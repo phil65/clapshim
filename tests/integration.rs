@@ -220,6 +220,7 @@ fn build_test_manifest(py_dir: &Path, mod_path: &Path) -> Manifest {
         name: "mytool".to_string(),
         version: Some("2.3.4".to_string()),
         python: "python3".to_string(),
+        original_script: None,
         entrypoint: Entrypoint {
             module: "demo_cli_mod".to_string(),
             attr: "passthrough_main".to_string(),
@@ -337,7 +338,7 @@ fn help_version_direct_passthrough_and_completions() {
     assert_eq!(parsed["mode"], "passthrough");
     assert_eq!(parsed["argv"], json!(["mytool", "legacy", "--flag"]));
 
-    // 6. Native shell completions
+    // 6. Native static & dynamic shell completions + --show-completion interception
     let comp_out = Command::new(clapshim_bin())
         .args(["completions", manifest_path.to_str().unwrap(), "zsh"])
         .output()
@@ -346,6 +347,39 @@ fn help_version_direct_passthrough_and_completions() {
     let comp_str = String::from_utf8_lossy(&comp_out.stdout);
     assert!(comp_str.contains("#compdef mytool"));
     assert!(comp_str.contains("build"));
+
+    let dyn_hook = Command::new(clapshim_bin())
+        .args([
+            "completions",
+            manifest_path.to_str().unwrap(),
+            "zsh",
+            "--dynamic",
+        ])
+        .output()
+        .unwrap();
+    assert!(dyn_hook.status.success());
+    assert!(String::from_utf8_lossy(&dyn_hook.stdout).contains("COMPLETE=zsh mytool"));
+
+    let dyn_live = Command::new(clapshim_bin())
+        .env("COMPLETE", "zsh")
+        .args(["run", manifest_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(dyn_live.status.success());
+    assert!(String::from_utf8_lossy(&dyn_live.stdout).contains("compdef"));
+
+    let show_comp = Command::new(clapshim_bin())
+        .args([
+            "run",
+            manifest_path.to_str().unwrap(),
+            "--",
+            "--show-completion",
+            "zsh",
+        ])
+        .output()
+        .unwrap();
+    assert!(show_comp.status.success());
+    assert!(String::from_utf8_lossy(&show_comp.stdout).contains("#compdef mytool"));
 
     // 7. Standalone codegen
     let gen_dir = tmp.path().join("standalone");

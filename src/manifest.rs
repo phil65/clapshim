@@ -30,6 +30,8 @@ pub struct Manifest {
     #[serde(default)]
     pub version: Option<String>,
     pub python: String,
+    #[serde(default)]
+    pub original_script: Option<String>,
     pub entrypoint: Entrypoint,
     #[serde(default)]
     pub watched_files: Vec<WatchedFile>,

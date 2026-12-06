@@ -38,6 +38,9 @@ enum Commands {
         /// Disable direct lazy dispatch (always pass through to Python entrypoint)
         #[arg(long)]
         no_direct: bool,
+        /// Parse `--help` output heuristically instead of introspecting the Python object
+        #[arg(long)]
+        from_help: bool,
         /// Overwrite an existing wrap
         #[arg(short, long)]
         force: bool,
@@ -63,6 +66,9 @@ enum Commands {
         /// Disable direct lazy dispatch
         #[arg(long)]
         no_direct: bool,
+        /// Parse `--help` output heuristically instead of introspecting the Python object
+        #[arg(long)]
+        from_help: bool,
     },
     /// List wrapped commands and their dispatch / staleness status
     List {
@@ -87,13 +93,25 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Print native shell completions for a wrapped command (or a manifest file)
+    /// Check health of wrapped commands (symlinks, backups, Python interpreter, freshness)
+    Doctor {
+        /// Explicit bin directory (defaults to active venv / current executable dir)
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+    },
+    /// Print or install native shell completions for a wrapped command (or a manifest file)
     Completions {
         /// Wrapped command name or path to a manifest JSON file
         target: String,
         /// Target shell
         #[arg(value_enum)]
         shell: Shell,
+        /// Emit/install dynamic `CompleteEnv` completion hook (~2 ms live completions)
+        #[arg(long)]
+        dynamic: bool,
+        /// Write completion file to the standard user shell completions directory
+        #[arg(long)]
+        install: bool,
         /// Explicit bin directory for resolving wrapped command manifests
         #[arg(long)]
         bin_dir: Option<PathBuf>,
@@ -275,8 +293,9 @@ fn run_multicall(prog: &str) -> ExitCode {
         return ExitCode::from(1);
     };
 
+    let origin_bin_dir = invoked_path.as_deref().and_then(Path::parent);
     match Manifest::load(&path) {
-        Ok(manifest) => clapshim::dispatch_manifest(&manifest, &raw_args),
+        Ok(manifest) => clapshim::dispatch_manifest_with_dir(&manifest, &raw_args, origin_bin_dir),
         Err(err) => {
             eprintln!("clapshim: failed to load {}: {err}", path.display());
             ExitCode::from(1)
@@ -292,6 +311,7 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
             python,
             app,
             no_direct,
+            from_help,
             force,
         } => {
             let (manifest_path, manifest) = wrap::wrap_command(WrapOptions {
@@ -300,6 +320,7 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
                 python: python.as_deref(),
                 app_spec: app.as_deref(),
                 allow_direct: !no_direct,
+                from_help,
                 force,
             })?;
             let (direct, passthrough) = count_dispatch_modes(&manifest.command);
@@ -322,6 +343,7 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
             all,
             bin_dir,
             no_direct,
+            from_help,
         } => {
             if all {
                 let dir = resolve_bin_dir(bin_dir.as_deref());
@@ -332,6 +354,7 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
                         python: Some(&manifest.python),
                         app_spec: None,
                         allow_direct: !no_direct,
+                        from_help,
                         force: true,
                     })?;
                     println!("Refreshed '{}' -> {}", updated.name, mp.display());
@@ -344,6 +367,7 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
                     python: None,
                     app_spec: None,
                     allow_direct: !no_direct,
+                    from_help,
                     force: true,
                 })?;
                 println!("Refreshed '{}' -> {}", updated.name, mp.display());
@@ -405,13 +429,54 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
             println!("  Speedup  : {:7.0}x", res.speedup);
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Doctor { bin_dir } => {
+            let dir = resolve_bin_dir(bin_dir.as_deref());
+            let entries = wrap::doctor(&dir)?;
+            if entries.is_empty() {
+                println!("No wrapped commands found for {}", dir.display());
+                return Ok(ExitCode::SUCCESS);
+            }
+            let mut has_issues = false;
+            for entry in entries {
+                if entry.issues.is_empty() {
+                    println!("ok   {}", entry.name);
+                } else {
+                    has_issues = true;
+                    println!("warn {}", entry.name);
+                    for issue in entry.issues {
+                        println!("       - {issue}");
+                    }
+                }
+            }
+            Ok(if has_issues {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            })
+        }
         Commands::Completions {
             target,
             shell,
+            dynamic,
+            install,
             bin_dir,
         } => {
             let manifest = load_target_manifest(&target, bin_dir.as_deref())?;
-            wrap::print_completions(&manifest, shell);
+            if install {
+                let path = wrap::install_completions(&manifest, shell, dynamic)?;
+                println!(
+                    "Installed {shell} completions for '{}' -> {}",
+                    manifest.name,
+                    path.display()
+                );
+            } else if dynamic {
+                print!(
+                    "{}",
+                    wrap::dynamic_completion_snippet(&manifest.name, shell)
+                );
+            } else {
+                wrap::print_completions(&manifest, shell);
+            }
             Ok(ExitCode::SUCCESS)
         }
         Commands::Run { manifest, args } => {

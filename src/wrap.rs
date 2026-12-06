@@ -121,11 +121,14 @@ fn prepend_pythonpath(extra: &Path) -> OsString {
     std::env::join_paths(paths).unwrap_or_else(|_| extra.as_os_str().to_os_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_synth_clap(
     python: &str,
     cmd_name: &str,
     app_spec: Option<&str>,
     allow_direct: bool,
+    from_help: bool,
+    script_path: Option<&Path>,
     out_path: &Path,
     extra_pythonpath: Option<&Path>,
 ) -> Result<std::process::Output> {
@@ -138,6 +141,12 @@ fn run_synth_clap(
     if !allow_direct {
         cmd.arg("--no-direct");
     }
+    if from_help {
+        cmd.arg("--from-help");
+    }
+    if let Some(sp) = script_path {
+        cmd.arg("--script-path").arg(sp);
+    }
     if let Some(extra) = extra_pythonpath {
         cmd.env("PYTHONPATH", prepend_pythonpath(extra));
     }
@@ -149,17 +158,29 @@ fn run_synth_clap(
 /// If the target Python environment does not have `clinspector` (or `synth_clap`) installed,
 /// automatically retries with `clinspector` injected via `PYTHONPATH` from `clapshim`'s own
 /// environment or `uv run --with clinspector>=2.3.0`.
+#[allow(clippy::too_many_arguments)]
 pub fn export_manifest_via_python(
     python: &str,
     cmd_name: &str,
     app_spec: Option<&str>,
     allow_direct: bool,
+    from_help: bool,
+    script_path: Option<&Path>,
     out_path: &Path,
 ) -> Result<Manifest> {
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut output = run_synth_clap(python, cmd_name, app_spec, allow_direct, out_path, None)?;
+    let mut output = run_synth_clap(
+        python,
+        cmd_name,
+        app_spec,
+        allow_direct,
+        from_help,
+        script_path,
+        out_path,
+        None,
+    )?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let missing_clinspector = stderr.contains("No module named 'clinspector")
@@ -173,6 +194,8 @@ pub fn export_manifest_via_python(
                 cmd_name,
                 app_spec,
                 allow_direct,
+                from_help,
+                script_path,
                 out_path,
                 Some(&extra_sp),
             )?;
@@ -195,6 +218,7 @@ pub struct WrapOptions<'a> {
     pub python: Option<&'a str>,
     pub app_spec: Option<&'a str>,
     pub allow_direct: bool,
+    pub from_help: bool,
     pub force: bool,
 }
 
@@ -230,13 +254,18 @@ pub fn wrap_command(opts: WrapOptions<'_>) -> Result<(PathBuf, Manifest)> {
         .unwrap_or_else(|| detect_python_for_script(source_script));
 
     let manifest_path = manifest_path_for(&bin_dir, opts.cmd_name);
-    let manifest = export_manifest_via_python(
+    let mut manifest = export_manifest_via_python(
         &python,
         opts.cmd_name,
         opts.app_spec,
         opts.allow_direct,
+        opts.from_help,
+        Some(source_script),
         &manifest_path,
     )?;
+    // Record backup script path so `--from-help` / opaque scripts can still exec via passthrough.
+    manifest.original_script = Some(backup_path.to_string_lossy().into_owned());
+    std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
 
     if !already_wrapped {
         if !target_path.exists() {
@@ -302,6 +331,113 @@ pub fn print_completions(manifest: &Manifest, shell: Shell) {
     let mut cmd = builder::build_command(manifest);
     let bin_name = manifest.name.clone();
     clap_complete::generate(shell, &mut cmd, bin_name, &mut std::io::stdout());
+}
+
+/// Return a 1-line dynamic completion registration snippet (`CompleteEnv`) for `shell`.
+pub fn dynamic_completion_snippet(cmd_name: &str, shell: Shell) -> String {
+    match shell {
+        Shell::Bash => format!("source <(COMPLETE=bash {cmd_name})\n"),
+        Shell::Zsh => format!("source <(COMPLETE=zsh {cmd_name})\n"),
+        Shell::Fish => format!("COMPLETE=fish {cmd_name} | source\n"),
+        Shell::PowerShell => {
+            format!(
+                "$env:COMPLETE='powershell'; {cmd_name} | Out-String | Invoke-Expression; Remove-Item Env:COMPLETE\n"
+            )
+        }
+        Shell::Elvish => format!("eval (E:COMPLETE=elvish {cmd_name} | slurp)\n"),
+        _ => format!("source <(COMPLETE=bash {cmd_name})\n"),
+    }
+}
+
+/// Install shell completion script (static or dynamic) into the standard user completion directory.
+pub fn install_completions(manifest: &Manifest, shell: Shell, dynamic: bool) -> Result<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .ok_or_else(|| Error::Message("could not determine HOME directory".to_string()))?;
+
+    let target = match shell {
+        Shell::Bash => home
+            .join(".local")
+            .join("share")
+            .join("bash-completion")
+            .join("completions")
+            .join(&manifest.name),
+        Shell::Zsh => home.join(".zfunc").join(format!("_{}", manifest.name)),
+        Shell::Fish => home
+            .join(".config")
+            .join("fish")
+            .join("completions")
+            .join(format!("{}.fish", manifest.name)),
+        Shell::Elvish => home
+            .join(".config")
+            .join("elvish")
+            .join("lib")
+            .join(format!("{}.elv", manifest.name)),
+        Shell::PowerShell => home
+            .join(".config")
+            .join("powershell")
+            .join(format!("{}.ps1", manifest.name)),
+        _ => {
+            return Err(Error::Message(format!(
+                "automatic install not supported for shell '{shell}'"
+            )));
+        }
+    };
+
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    if dynamic {
+        let snippet = dynamic_completion_snippet(&manifest.name, shell);
+        std::fs::write(&target, snippet)?;
+    } else {
+        let mut buf = Vec::new();
+        let mut cmd = builder::build_command(manifest);
+        let bin_name = manifest.name.clone();
+        clap_complete::generate(shell, &mut cmd, bin_name, &mut buf);
+        std::fs::write(&target, buf)?;
+    }
+    Ok(target)
+}
+
+#[derive(Debug, Clone)]
+pub struct DoctorEntry {
+    pub name: String,
+    pub issues: Vec<String>,
+}
+
+/// Check health of every wrapped command in `bin_dir` (symlink, backup, Python interpreter, freshness).
+pub fn doctor(bin_dir: &Path) -> Result<Vec<DoctorEntry>> {
+    let items = list_wrapped(bin_dir)?;
+    let mut reports = Vec::with_capacity(items.len());
+    for (_, manifest) in items {
+        let mut issues = Vec::new();
+        let cmd_path = bin_dir.join(&manifest.name);
+        if cmd_path.symlink_metadata().is_err() {
+            issues.push(format!("missing shim binary at {}", cmd_path.display()));
+        }
+        let backup = backup_path_for(bin_dir, &manifest.name);
+        if !backup.exists() {
+            issues.push(format!("missing original backup at {}", backup.display()));
+        }
+        let py_path = Path::new(&manifest.python);
+        if py_path.is_absolute() && !py_path.is_file() {
+            issues.push(format!("Python interpreter missing: {}", manifest.python));
+        }
+        if manifest.is_stale() {
+            issues.push(
+                "manifest is stale (watched Python file changed); run `clapshim refresh`"
+                    .to_string(),
+            );
+        }
+        reports.push(DoctorEntry {
+            name: manifest.name,
+            issues,
+        });
+    }
+    Ok(reports)
 }
 
 /// List all wrapped commands whose manifests exist under `<bin_dir>/../share/clapshim/`.

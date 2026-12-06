@@ -4,13 +4,93 @@ pub mod exec;
 pub mod manifest;
 pub mod wrap;
 
-use std::process::ExitCode;
+use std::path::Path;
+use std::process::{Command as ProcessCommand, ExitCode, Stdio};
+
+use clap_complete::{CompleteEnv, Shell};
 
 use crate::manifest::{DispatchSpec, Manifest};
 
-/// Parse `raw_args` with `clap` according to `manifest`, handle `--help` / `--version` / errors
-/// natively in Rust, and dispatch valid commands to Python (direct or passthrough).
+fn detect_shell(explicit: Option<&str>) -> Shell {
+    let raw = explicit
+        .map(ToString::to_string)
+        .or_else(|| {
+            std::env::var("SHELL").ok().and_then(|s| {
+                Path::new(&s)
+                    .file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+            })
+        })
+        .unwrap_or_default();
+    match raw.to_ascii_lowercase().as_str() {
+        "bash" => Shell::Bash,
+        "zsh" => Shell::Zsh,
+        "fish" => Shell::Fish,
+        "powershell" | "pwsh" => Shell::PowerShell,
+        "elvish" => Shell::Elvish,
+        _ => Shell::Bash,
+    }
+}
+
+fn maybe_spawn_background_refresh(manifest: &Manifest, bin_dir: Option<&Path>) {
+    let enabled = std::env::var("CLAPSHIM_AUTO_REFRESH")
+        .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(false);
+    if !enabled {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = ProcessCommand::new(exe);
+    cmd.args(["refresh", &manifest.name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(dir) = bin_dir {
+        cmd.arg("--bin-dir").arg(dir);
+    }
+    let _ = cmd.spawn();
+}
+
+/// Parse `raw_args` with `clap` according to `manifest`, handle dynamic completions / `--help` /
+/// `--version` / errors natively in Rust, and dispatch valid commands to Python.
 pub fn dispatch_manifest(manifest: &Manifest, raw_args: &[String]) -> ExitCode {
+    dispatch_manifest_with_dir(manifest, raw_args, None)
+}
+
+/// Same as [`dispatch_manifest`], also passing the originating `bin_dir` for optional
+/// background auto-refresh when `CLAPSHIM_AUTO_REFRESH=1`.
+pub fn dispatch_manifest_with_dir(
+    manifest: &Manifest,
+    raw_args: &[String],
+    bin_dir: Option<&Path>,
+) -> ExitCode {
+    // 1. Dynamic Rust completions (`COMPLETE=<shell> <cmd>`) — ~2 ms, zero Python!
+    if std::env::var_os("COMPLETE").is_some() {
+        let mut os_args: Vec<std::ffi::OsString> = Vec::with_capacity(raw_args.len() + 1);
+        os_args.push(manifest.name.clone().into());
+        os_args.extend(raw_args.iter().map(Into::into));
+        let handled = CompleteEnv::with_factory(|| builder::build_command(manifest))
+            .try_complete(os_args, std::env::current_dir().ok().as_deref());
+        match handled {
+            Ok(true) => return ExitCode::SUCCESS,
+            Ok(false) => {}
+            Err(err) => {
+                eprintln!("clapshim: completion error: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    // 2. Intercept Typer's `--show-completion [shell]` with fast native completions
+    if raw_args.first().map(String::as_str) == Some("--show-completion") && raw_args.len() <= 2 {
+        let shell = detect_shell(raw_args.get(1).map(String::as_str));
+        wrap::print_completions(manifest, shell);
+        return ExitCode::SUCCESS;
+    }
+
+    // 3. Staleness check on watched Python source files (~50 us)
     let skip_stale_check = std::env::var_os("CLAPSHIM_NO_STALE_CHECK").is_some();
     if !skip_stale_check && manifest.is_stale() {
         if std::env::var_os("CLAPSHIM_DEBUG").is_some() {
@@ -19,6 +99,7 @@ pub fn dispatch_manifest(manifest: &Manifest, raw_args: &[String]) -> ExitCode {
                 manifest.name
             );
         }
+        maybe_spawn_background_refresh(manifest, bin_dir);
         return match exec::exec_passthrough(manifest, raw_args) {
             Ok(code) => code,
             Err(err) => {

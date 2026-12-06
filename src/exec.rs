@@ -52,10 +52,18 @@ if isinstance(res, int):
 "#;
 
 /// Execute the original Python CLI entrypoint verbatim with the raw `argv`.
+///
+/// If the manifest has no `entrypoint` module/attr (e.g. an opaque script wrapped via
+/// `--from-help`), executes `original_script` directly instead.
 pub fn exec_passthrough(manifest: &Manifest, raw_args: &[String]) -> Result<ExitCode> {
     if manifest.entrypoint.module.is_empty() || manifest.entrypoint.attr.is_empty() {
+        if let Some(script) = &manifest.original_script {
+            let mut cmd = ProcessCommand::new(script);
+            cmd.args(raw_args);
+            return run_or_exec(cmd);
+        }
         return Err(Error::Message(format!(
-            "manifest for '{}' has no entrypoint module/attr for passthrough execution",
+            "manifest for '{}' has no entrypoint module/attr or original_script for passthrough execution",
             manifest.name
         )));
     }

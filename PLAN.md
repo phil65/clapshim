@@ -41,11 +41,11 @@ Every phase ends green on `mbx fmt --all --check`, `mbx clippy --all-targets -- 
 
 ## Phase 2: Opaque CLI Fallback & Dynamic Native Completions
 
-- [ ] **`--from-help` fallback via `clinspector.parse_help_text`**:
+- [x] **`--from-help` fallback via `clinspector.parse_help_text`**:
       When entrypoint discovery cannot find a Click/Typer/Cleo/Cappa/Cyclopts/argparse object
       (e.g. `ArgumentParser` built inside `main()`, `fire`, or custom scripts), recursively run
       `<cmd> --help` and parse it via `clinspector.parse_help_text` into a passthrough manifest.
-- [ ] **Dynamic Rust shell completions (`clap_complete::CompleteEnv`)**:
+- [x] **Dynamic Rust shell completions (`clap_complete::CompleteEnv`)**:
       Support dynamic 2 ms completions (`COMPLETE=<shell> <cmd>`) for subcommands, flags, choices,
       and filesystem paths, plus `clapshim completions --install <cmd>` and intercepting Typer's
       `--show-completion` / `--install-completion`.
@@ -54,11 +54,11 @@ Every phase ends green on `mbx fmt --all --check`, `mbx clippy --all-targets -- 
 
 ## Phase 3: Hygiene, Self-Healing & Distribution
 
-- [ ] **`clapshim doctor`**: verify symlink integrity, Python interpreter availability, manifest
+- [x] **`clapshim doctor`**: verify symlink integrity, Python interpreter availability, manifest
       freshness, and broken wraps across venvs / `~/.local/bin` (`uv tool`).
-- [ ] **Opt-in background auto-refresh (`CLAPSHIM_AUTO_REFRESH=1`)**: when a watched source file's
+- [x] **Opt-in background auto-refresh (`CLAPSHIM_AUTO_REFRESH=1`)**: when a watched source file's
       `mtime` changes, pass through immediately and refresh the manifest asynchronously.
-- [ ] **Release automation**:
+- [x] **Release automation**:
       - `.github/workflows/release_python.yml` (`maturin` `bindings = "bin"` wheels for Linux
         x86_64/aarch64, macOS x86_64/aarch64, Windows x64 -> PyPI Trusted Publishing).
       - `.github/workflows/release_cli.yml` (standalone archives + `SHA256SUMS.txt` on GitHub

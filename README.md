@@ -27,18 +27,22 @@ installs a BusyBox-style multicall symlink to a single prebuilt native Rust bina
 ## Usage
 
 ```bash
-# Wrap any installed Python CLI in your current venv / PATH
+# Wrap any installed Python CLI in your current venv / PATH (falls back to --help parsing if opaque)
 clapshim wrap mknodes
+clapshim wrap my-opaque-script --from-help
 
-# Instant native --help (~2-4 ms, zero Python!)
+# Instant native --help (~2 ms, zero Python!)
 mknodes --help
 mknodes build --help
 
-# Generate instant native shell completions (bash, zsh, fish, powershell, elvish)
-clapshim completions mknodes zsh > _mknodes
+# Native static or ~2 ms dynamic shell completions (bash, zsh, fish, powershell, elvish)
+clapshim completions mknodes zsh --install
+clapshim completions mknodes zsh --dynamic
 
-# Inspect wrapped commands and staleness
-clapshim list
+# Inspect wrapped commands, dispatch reasons, health, and live speedup
+clapshim list --verbose
+clapshim doctor
+clapshim bench mknodes
 
 # Refresh manifests after upgrading or editing a CLI
 clapshim refresh --all
@@ -52,6 +56,7 @@ clapshim compile mknodes --out ./mknodes-shim --build
 
 ### Environment Variables
 
+- `CLAPSHIM_AUTO_REFRESH=1`: asynchronously refresh stale manifests in the background after falling back to Python.
 - `CLAPSHIM_PASSTHROUGH=1`: force pass-through to the original Python entrypoint.
 - `CLAPSHIM_NO_STALE_CHECK=1`: skip watched-file `mtime` checks.
 - `CLAPSHIM_DEBUG=1`: log fallback reasons to stderr.

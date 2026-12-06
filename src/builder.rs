@@ -493,6 +493,7 @@ mod tests {
             name: "demo".to_string(),
             version: Some("1.0.0".to_string()),
             python: "python3".to_string(),
+            original_script: None,
             entrypoint: Entrypoint {
                 module: "demo.cli".to_string(),
                 attr: "main".to_string(),
