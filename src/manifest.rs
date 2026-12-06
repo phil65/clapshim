@@ -71,17 +71,25 @@ pub struct CommandSpec {
     pub subcommands: BTreeMap<String, CommandSpec>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "mode", rename_all = "lowercase")]
 pub enum DispatchSpec {
-    #[default]
-    Passthrough,
+    Passthrough {
+        #[serde(default)]
+        reason: Option<String>,
+    },
     Direct {
         module: String,
         qualname: String,
         #[serde(default)]
         coercions: BTreeMap<String, String>,
     },
+}
+
+impl Default for DispatchSpec {
+    fn default() -> Self {
+        Self::Passthrough { reason: None }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +110,8 @@ pub struct ParamSpec {
     pub secondary_opts: Vec<String>,
     #[serde(default)]
     pub help: Option<String>,
+    #[serde(default)]
+    pub help_heading: Option<String>,
     #[serde(default)]
     pub default: Option<Value>,
     #[serde(default)]

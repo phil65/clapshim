@@ -1,3 +1,4 @@
+use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::builder::{PossibleValuesParser, ValueParser};
 use clap::{Arg, ArgAction, ArgMatches, Command, ValueHint};
 use serde_json::{Map, Value};
@@ -6,24 +7,43 @@ use crate::manifest::{CommandSpec, Manifest, Nargs, ParamSpec};
 
 const NEG_PREFIX: &str = "__clapshim_neg_";
 
+/// Shared modern CLI color palette (matches `uv` / `cargo` style).
+pub fn clap_styles() -> Styles {
+    Styles::styled()
+        .header(AnsiColor::BrightCyan.on_default() | Effects::BOLD)
+        .usage(AnsiColor::BrightCyan.on_default() | Effects::BOLD)
+        .literal(AnsiColor::BrightGreen.on_default() | Effects::BOLD)
+        .placeholder(AnsiColor::Cyan.on_default())
+        .valid(AnsiColor::Green.on_default())
+        .invalid(AnsiColor::Red.on_default() | Effects::BOLD)
+        .error(AnsiColor::Red.on_default() | Effects::BOLD)
+}
+
 /// Build a dynamic `clap::Command` tree from a `Manifest`.
 pub fn build_command(manifest: &Manifest) -> Command {
     let mut cmd = build_subcommand(&manifest.command, manifest.version.as_deref());
-    cmd = cmd.name(manifest.name.clone());
+    cmd = cmd.name(manifest.name.clone()).styles(clap_styles());
     cmd
 }
 
 fn build_subcommand(spec: &CommandSpec, version: Option<&str>) -> Command {
-    let mut cmd = Command::new(spec.name.clone());
+    let mut cmd = Command::new(spec.name.clone()).styles(clap_styles());
 
     if !spec.description.is_empty() {
         let trimmed = spec.description.trim();
+        let prefix = if spec.deprecated { "[deprecated] " } else { "" };
         if let Some((first_para, _)) = trimmed.split_once("\n\n") {
-            let short = first_para.split_whitespace().collect::<Vec<_>>().join(" ");
-            cmd = cmd.about(short).long_about(trimmed.to_string());
+            let short = format!(
+                "{prefix}{}",
+                first_para.split_whitespace().collect::<Vec<_>>().join(" ")
+            );
+            let long = format!("{prefix}{trimmed}");
+            cmd = cmd.about(short).long_about(long);
         } else {
-            cmd = cmd.about(trimmed.to_string());
+            cmd = cmd.about(format!("{prefix}{trimmed}"));
         }
+    } else if spec.deprecated {
+        cmd = cmd.about("[deprecated]".to_string());
     }
     if let Some(epilog) = &spec.epilog
         && !epilog.is_empty()
@@ -116,6 +136,11 @@ fn build_args(param: &ParamSpec) -> Vec<Arg> {
     {
         arg = arg.help(help.clone());
     }
+    if let Some(heading) = &param.help_heading
+        && !heading.is_empty()
+    {
+        arg = arg.help_heading(heading.clone());
+    }
     if param.hidden {
         arg = arg.hide(true);
     }
@@ -151,6 +176,11 @@ fn build_args(param: &ParamSpec) -> Vec<Arg> {
             .action(ArgAction::SetTrue)
             .overrides_with(param.name.clone());
         neg = apply_opt_flags(neg, &param.secondary_opts);
+        if let Some(heading) = &param.help_heading
+            && !heading.is_empty()
+        {
+            neg = neg.help_heading(heading.clone());
+        }
         if param.hidden {
             neg = neg.hide(true);
         }
@@ -372,6 +402,7 @@ mod tests {
                         opts: vec![],
                         secondary_opts: vec![],
                         help: Some("Output dir".to_string()),
+                        help_heading: None,
                         default: None,
                         envvar: None,
                         value_type: Some("path".to_string()),
@@ -393,6 +424,7 @@ mod tests {
                         opts: vec!["--strict".to_string()],
                         secondary_opts: vec!["--no-strict".to_string()],
                         help: Some("Fail on warnings".to_string()),
+                        help_heading: Some("Build options".to_string()),
                         default: Some(Value::Bool(true)),
                         envvar: None,
                         value_type: Some("bool".to_string()),
@@ -414,6 +446,7 @@ mod tests {
                         opts: vec!["-j".to_string(), "--jobs".to_string()],
                         secondary_opts: vec![],
                         help: Some("Parallel jobs".to_string()),
+                        help_heading: None,
                         default: Some(Value::Number(4.into())),
                         envvar: None,
                         value_type: Some("int".to_string()),
@@ -435,6 +468,7 @@ mod tests {
                         opts: vec!["-v".to_string()],
                         secondary_opts: vec![],
                         help: Some("Verbosity".to_string()),
+                        help_heading: None,
                         default: Some(Value::Number(0.into())),
                         envvar: None,
                         value_type: Some("int".to_string()),
@@ -472,7 +506,7 @@ mod tests {
                 deprecated: false,
                 hidden: false,
                 has_callback: false,
-                dispatch: DispatchSpec::Passthrough,
+                dispatch: DispatchSpec::Passthrough { reason: None },
                 params: vec![],
                 subcommands,
             },

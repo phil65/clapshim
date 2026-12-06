@@ -1,5 +1,7 @@
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Command as ProcessCommand;
+use std::process::{Command as ProcessCommand, Stdio};
+use std::time::Instant;
 
 use clap_complete::Shell;
 
@@ -8,7 +10,7 @@ use crate::manifest::{Error, Manifest, Result, manifest_path_for};
 
 const ORIG_SUFFIX: &str = ".clapshim-orig";
 
-fn backup_path_for(bin_dir: &Path, cmd_name: &str) -> PathBuf {
+pub fn backup_path_for(bin_dir: &Path, cmd_name: &str) -> PathBuf {
     bin_dir.join(format!(".{cmd_name}{ORIG_SUFFIX}"))
 }
 
@@ -61,7 +63,92 @@ pub fn detect_python_for_script(script_path: &Path) -> String {
     "python3".to_string()
 }
 
+fn find_sibling_clinspector_site_packages() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let prefix = exe.parent()?.parent()?;
+    let lib_dir = prefix.join("lib");
+    if let Ok(entries) = std::fs::read_dir(&lib_dir) {
+        for entry in entries.flatten() {
+            let sp = entry.path().join("site-packages");
+            if sp
+                .join("clinspector")
+                .join("synthesis")
+                .join("synth_clap.py")
+                .is_file()
+            {
+                return Some(sp);
+            }
+        }
+    }
+    let win_sp = prefix.join("Lib").join("site-packages");
+    if win_sp
+        .join("clinspector")
+        .join("synthesis")
+        .join("synth_clap.py")
+        .is_file()
+    {
+        return Some(win_sp);
+    }
+    None
+}
+
+fn resolve_clinspector_via_uv() -> Option<PathBuf> {
+    let out = ProcessCommand::new("uv")
+        .args([
+            "run",
+            "--no-project",
+            "--with",
+            "clinspector>=2.3.0",
+            "python",
+            "-c",
+            "import clinspector.synthesis.synth_clap, pathlib; print(pathlib.Path(clinspector.__file__).parent.parent)",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let path = PathBuf::from(line);
+    path.is_dir().then_some(path)
+}
+
+fn prepend_pythonpath(extra: &Path) -> OsString {
+    let mut paths = vec![extra.to_path_buf()];
+    if let Some(existing) = std::env::var_os("PYTHONPATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    std::env::join_paths(paths).unwrap_or_else(|_| extra.as_os_str().to_os_string())
+}
+
+fn run_synth_clap(
+    python: &str,
+    cmd_name: &str,
+    app_spec: Option<&str>,
+    allow_direct: bool,
+    out_path: &Path,
+    extra_pythonpath: Option<&Path>,
+) -> Result<std::process::Output> {
+    let mut cmd = ProcessCommand::new(python);
+    cmd.args(["-m", "clinspector.synthesis.synth_clap", cmd_name, "-o"])
+        .arg(out_path);
+    if let Some(app) = app_spec {
+        cmd.args(["--app", app]);
+    }
+    if !allow_direct {
+        cmd.arg("--no-direct");
+    }
+    if let Some(extra) = extra_pythonpath {
+        cmd.env("PYTHONPATH", prepend_pythonpath(extra));
+    }
+    Ok(cmd.output()?)
+}
+
 /// Run `python -m clinspector.synthesis.synth_clap` to export a command's manifest JSON.
+///
+/// If the target Python environment does not have `clinspector` (or `synth_clap`) installed,
+/// automatically retries with `clinspector` injected via `PYTHONPATH` from `clapshim`'s own
+/// environment or `uv run --with clinspector>=2.3.0`.
 pub fn export_manifest_via_python(
     python: &str,
     cmd_name: &str,
@@ -72,21 +159,30 @@ pub fn export_manifest_via_python(
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut cmd = ProcessCommand::new(python);
-    cmd.args(["-m", "clinspector.synthesis.synth_clap", cmd_name, "-o"])
-        .arg(out_path);
-    if let Some(app) = app_spec {
-        cmd.args(["--app", app]);
+    let mut output = run_synth_clap(python, cmd_name, app_spec, allow_direct, out_path, None)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let missing_clinspector = stderr.contains("No module named 'clinspector")
+            || stderr.contains("No module named clinspector");
+        if missing_clinspector
+            && let Some(extra_sp) =
+                find_sibling_clinspector_site_packages().or_else(resolve_clinspector_via_uv)
+        {
+            output = run_synth_clap(
+                python,
+                cmd_name,
+                app_spec,
+                allow_direct,
+                out_path,
+                Some(&extra_sp),
+            )?;
+        }
     }
-    if !allow_direct {
-        cmd.arg("--no-direct");
-    }
-    let output = cmd.output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(Error::Message(format!(
             "failed to export manifest for '{cmd_name}' using `{python}`:\n{stderr}\n\
-             (hint: make sure `clinspector` is installed in that environment)"
+             (hint: install `clinspector>=2.3.0` or make `uv` available on PATH)"
         )));
     }
     Manifest::load(out_path)
@@ -230,4 +326,63 @@ pub fn list_wrapped(bin_dir: &Path) -> Result<Vec<(PathBuf, Manifest)>> {
     }
     items.sort_by(|a, b| a.1.name.cmp(&b.1.name));
     Ok(items)
+}
+
+#[derive(Debug, Clone)]
+pub struct BenchResult {
+    pub python_median_ms: f64,
+    pub shim_median_ms: f64,
+    pub speedup: f64,
+}
+
+fn measure_median_ms(exe: &Path, args: &[String], runs: usize) -> Result<f64> {
+    let mut samples = Vec::with_capacity(runs);
+    for _ in 0..runs {
+        let t0 = Instant::now();
+        let _ = ProcessCommand::new(exe)
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    samples.sort_by(|a, b| a.total_cmp(b));
+    Ok(samples[samples.len() / 2])
+}
+
+/// Benchmark the original Python script (`.clapshim-orig`) against the wrapped `clapshim` binary.
+pub fn bench_command(
+    cmd_name: &str,
+    bin_dir: Option<&Path>,
+    runs: usize,
+    args: &[String],
+) -> Result<BenchResult> {
+    let target_path = if let Some(dir) = bin_dir {
+        dir.join(cmd_name)
+    } else {
+        find_command_in_path(cmd_name)?
+    };
+    let dir = target_path.parent().ok_or_else(|| {
+        Error::Message(format!("invalid command path: {}", target_path.display()))
+    })?;
+    let backup_path = backup_path_for(dir, cmd_name);
+    if !backup_path.exists() {
+        return Err(Error::Message(format!(
+            "'{cmd_name}' is not wrapped in {} (run `clapshim wrap {cmd_name}` first)",
+            dir.display()
+        )));
+    }
+    let runs = runs.max(1);
+    let python_median_ms = measure_median_ms(&backup_path, args, runs)?;
+    let shim_median_ms = measure_median_ms(&target_path, args, runs)?;
+    let speedup = if shim_median_ms > 0.0 {
+        python_median_ms / shim_median_ms
+    } else {
+        0.0
+    };
+    Ok(BenchResult {
+        python_median_ms,
+        shim_median_ms,
+        speedup,
+    })
 }

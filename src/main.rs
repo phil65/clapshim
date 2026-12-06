@@ -12,6 +12,7 @@ use clapshim::wrap::{self, WrapOptions};
 #[command(
     name = "clapshim",
     version,
+    styles = clapshim::builder::clap_styles(),
     about = "Instant native Rust clap frontend & shell-completion shim for any Python CLI"
 )]
 struct Cli {
@@ -68,6 +69,23 @@ enum Commands {
         /// Explicit bin directory (defaults to current executable dir)
         #[arg(long)]
         bin_dir: Option<PathBuf>,
+        /// Show per-subcommand dispatch mode and passthrough reasons
+        #[arg(short, long)]
+        verbose: bool,
+    },
+    /// Benchmark a wrapped command against its original Python script
+    Bench {
+        /// Wrapped command name
+        command: String,
+        /// Number of iterations per side (default: 5)
+        #[arg(short = 'n', long, default_value_t = 5)]
+        runs: usize,
+        /// Explicit bin directory containing the wrapped command
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+        /// Arguments passed to both executables (defaults to `--help`)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
     /// Print native shell completions for a wrapped command (or a manifest file)
     Completions {
@@ -167,7 +185,7 @@ fn count_dispatch_modes(spec: &CommandSpec) -> (usize, usize) {
     if spec.subcommands.is_empty() {
         match spec.dispatch {
             DispatchSpec::Direct { .. } => direct += 1,
-            DispatchSpec::Passthrough => passthrough += 1,
+            DispatchSpec::Passthrough { .. } => passthrough += 1,
         }
     } else {
         for sub in spec.subcommands.values() {
@@ -177,6 +195,36 @@ fn count_dispatch_modes(spec: &CommandSpec) -> (usize, usize) {
         }
     }
     (direct, passthrough)
+}
+
+fn print_command_dispatch(spec: &CommandSpec, prefix: &str) {
+    if spec.subcommands.is_empty() {
+        let label = if prefix.is_empty() {
+            spec.name.as_str()
+        } else {
+            prefix
+        };
+        match &spec.dispatch {
+            DispatchSpec::Direct {
+                module, qualname, ..
+            } => {
+                println!("  {label:<24} direct       -> {module}:{qualname}");
+            }
+            DispatchSpec::Passthrough { reason } => {
+                let why = reason.as_deref().unwrap_or("unspecified");
+                println!("  {label:<24} passthrough  ({why})");
+            }
+        }
+    } else {
+        for (name, sub) in &spec.subcommands {
+            let next = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix} {name}")
+            };
+            print_command_dispatch(sub, &next);
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -306,7 +354,7 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
                 ))
             }
         }
-        Commands::List { bin_dir } => {
+        Commands::List { bin_dir, verbose } => {
             let dir = resolve_bin_dir(bin_dir.as_deref());
             let items = wrap::list_wrapped(&dir)?;
             if items.is_empty() {
@@ -328,7 +376,33 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
                     direct,
                     passthrough
                 );
+                if verbose {
+                    print_command_dispatch(&manifest.command, "");
+                }
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Bench {
+            command,
+            runs,
+            bin_dir,
+            args,
+        } => {
+            let bench_args = if args.is_empty() {
+                vec!["--help".to_string()]
+            } else {
+                args
+            };
+            let res = wrap::bench_command(&command, bin_dir.as_deref(), runs, &bench_args)?;
+            println!(
+                "{} {} (median of {} runs):",
+                command,
+                bench_args.join(" "),
+                runs.max(1)
+            );
+            println!("  Python   : {:7.1} ms", res.python_median_ms);
+            println!("  clapshim : {:7.2} ms", res.shim_median_ms);
+            println!("  Speedup  : {:7.0}x", res.speedup);
             Ok(ExitCode::SUCCESS)
         }
         Commands::Completions {

@@ -89,6 +89,7 @@ fn build_test_manifest(py_dir: &Path, mod_path: &Path) -> Manifest {
                     opts: vec![],
                     secondary_opts: vec![],
                     help: Some("Target path".to_string()),
+                    help_heading: None,
                     default: None,
                     envvar: None,
                     value_type: Some("path".to_string()),
@@ -110,6 +111,7 @@ fn build_test_manifest(py_dir: &Path, mod_path: &Path) -> Manifest {
                     opts: vec!["--color".to_string()],
                     secondary_opts: vec![],
                     help: Some("Color choice".to_string()),
+                    help_heading: Some("Appearance".to_string()),
                     default: Some(json!("red")),
                     envvar: None,
                     value_type: Some("choice".to_string()),
@@ -131,6 +133,7 @@ fn build_test_manifest(py_dir: &Path, mod_path: &Path) -> Manifest {
                     opts: vec!["--strict".to_string()],
                     secondary_opts: vec!["--no-strict".to_string()],
                     help: Some("Strict mode".to_string()),
+                    help_heading: None,
                     default: Some(json!(true)),
                     envvar: None,
                     value_type: Some("bool".to_string()),
@@ -152,6 +155,7 @@ fn build_test_manifest(py_dir: &Path, mod_path: &Path) -> Manifest {
                     opts: vec!["-v".to_string()],
                     secondary_opts: vec![],
                     help: Some("Verbosity".to_string()),
+                    help_heading: None,
                     default: Some(json!(0)),
                     envvar: None,
                     value_type: Some("int".to_string()),
@@ -178,16 +182,19 @@ fn build_test_manifest(py_dir: &Path, mod_path: &Path) -> Manifest {
             description: "Passthrough command".to_string(),
             usage: String::new(),
             epilog: None,
-            deprecated: false,
+            deprecated: true,
             hidden: false,
             has_callback: true,
-            dispatch: DispatchSpec::Passthrough,
+            dispatch: DispatchSpec::Passthrough {
+                reason: Some("option has parameter callback".to_string()),
+            },
             params: vec![ParamSpec {
                 name: "flag".to_string(),
                 param_type_name: "option".to_string(),
                 opts: vec!["--flag".to_string()],
                 secondary_opts: vec![],
                 help: Some("Some flag".to_string()),
+                help_heading: None,
                 default: Some(json!(false)),
                 envvar: None,
                 value_type: Some("bool".to_string()),
@@ -229,7 +236,7 @@ fn build_test_manifest(py_dir: &Path, mod_path: &Path) -> Manifest {
             deprecated: false,
             hidden: false,
             has_callback: false,
-            dispatch: DispatchSpec::Passthrough,
+            dispatch: DispatchSpec::Passthrough { reason: None },
             params: vec![],
             subcommands,
         },
@@ -257,7 +264,15 @@ fn help_version_direct_passthrough_and_completions() {
     let help_str = String::from_utf8_lossy(&help_out.stdout);
     assert!(help_str.contains("Test tool powered by clapshim"));
     assert!(help_str.contains("build"));
-    assert!(help_str.contains("legacy"));
+    assert!(help_str.contains("[deprecated] Passthrough command"));
+
+    // 1b. Subcommand help renders grouped help_heading panels
+    let sub_help = Command::new(clapshim_bin())
+        .args(["run", manifest_path.to_str().unwrap(), "build", "--help"])
+        .output()
+        .unwrap();
+    assert!(sub_help.status.success());
+    assert!(String::from_utf8_lossy(&sub_help.stdout).contains("Appearance:"));
 
     // 2. --version works natively
     let ver_out = Command::new(clapshim_bin())
