@@ -36,19 +36,34 @@ pub fn find_command_in_path(cmd_name: &str) -> Result<PathBuf> {
     )))
 }
 
-/// Inspect a Python console script's shebang to find the venv Python interpreter, falling back
-/// to `<bin_dir>/python` or `python3`.
+/// Inspect a Python console script's shebang (or `#!/bin/sh` + `'''exec'` trampoline) to find
+/// the venv Python interpreter, falling back to `<bin_dir>/python` or `python3`.
 pub fn detect_python_for_script(script_path: &Path) -> String {
-    if let Ok(raw) = std::fs::read_to_string(script_path)
-        && let Some(first_line) = raw.lines().next()
-        && let Some(shebang) = first_line.strip_prefix("#!")
-    {
-        let trimmed = shebang.trim();
-        // Handle `#!/bin/sh` or `#!/usr/bin/env python3` vs direct `#!/path/to/.venv/bin/python`
-        if !trimmed.is_empty() && !trimmed.contains("/sh") {
+    if let Ok(raw) = std::fs::read_to_string(script_path) {
+        let mut lines = raw.lines();
+        if let Some(first_line) = lines.next()
+            && let Some(shebang) = first_line.strip_prefix("#!")
+        {
+            let trimmed = shebang.trim();
             let parts: Vec<&str> = trimmed.split_whitespace().collect();
-            if parts.len() == 1 && Path::new(parts[0]).is_file() {
+            let is_sh_trampoline = parts.first().is_some_and(|p| p.ends_with("/sh"));
+            if is_sh_trampoline {
+                // Handle `uv` / `pip` long-path trampoline: `'''exec' "/path/to/python" "$0" "$@"`
+                if let Some(second_line) = lines.next()
+                    && let Some(rest) = second_line.strip_prefix("'''exec'")
+                {
+                    let candidate = rest.trim().trim_start_matches('"');
+                    if let Some(end) = candidate.find('"') {
+                        let py = &candidate[..end];
+                        if Path::new(py).is_file() {
+                            return py.to_string();
+                        }
+                    }
+                }
+            } else if parts.len() == 1 && Path::new(parts[0]).is_file() {
                 return parts[0].to_string();
+            } else if parts.len() >= 2 && parts[0].ends_with("/env") {
+                return parts[1].to_string();
             }
         }
     }
@@ -153,11 +168,54 @@ fn run_synth_clap(
     Ok(cmd.output()?)
 }
 
+fn run_from_help_via_host_python(
+    cmd_name: &str,
+    script_path: &Path,
+    out_path: &Path,
+) -> Option<std::process::Output> {
+    // 1. Try current PYTHONPATH / python3 if it's Python >= 3.14 with clinspector
+    if let Ok(out) = run_synth_clap(
+        "python3",
+        cmd_name,
+        None,
+        false,
+        true,
+        Some(script_path),
+        out_path,
+        find_sibling_clinspector_site_packages().as_deref(),
+    ) && out.status.success()
+    {
+        return Some(out);
+    }
+    // 2. Fallback: run clinspector on Python >= 3.14 via `uv`
+    let mut cmd = ProcessCommand::new("uv");
+    cmd.args([
+        "run",
+        "--no-project",
+        "--python",
+        ">=3.14",
+        "--with",
+        "clinspector>=2.4.1",
+        "python",
+        "-m",
+        "clinspector.synthesis.synth_clap",
+        cmd_name,
+        "--from-help",
+        "--script-path",
+    ])
+    .arg(script_path)
+    .arg("-o")
+    .arg(out_path);
+    cmd.output().ok()
+}
+
 /// Run `python -m clinspector.synthesis.synth_clap` to export a command's manifest JSON.
 ///
-/// If the target Python environment does not have `clinspector` (or `synth_clap`) installed,
-/// automatically retries with `clinspector` injected via `PYTHONPATH` from `clapshim`'s own
-/// environment or `uv run --with clinspector>=2.3.0`.
+/// 1. Tries `<python> -m clinspector.synthesis.synth_clap` directly.
+/// 2. If `clinspector` is missing in `<python>`, injects it on `PYTHONPATH` from `clapshim`'s
+///    sibling `site-packages` or `uv`.
+/// 3. If `<python>` still fails (e.g. target venv is Python < 3.14) and `script_path` is known,
+///    falls back to running `synth_clap --from-help` on Python >= 3.14.
 #[allow(clippy::too_many_arguments)]
 pub fn export_manifest_via_python(
     python: &str,
@@ -201,11 +259,19 @@ pub fn export_manifest_via_python(
             )?;
         }
     }
+    if !output.status.success()
+        && app_spec.is_none()
+        && let Some(sp) = script_path
+        && let Some(fallback_out) = run_from_help_via_host_python(cmd_name, sp, out_path)
+        && fallback_out.status.success()
+    {
+        output = fallback_out;
+    }
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(Error::Message(format!(
             "failed to export manifest for '{cmd_name}' using `{python}`:\n{stderr}\n\
-             (hint: install `clinspector>=2.3.0` or make `uv` available on PATH)"
+             (hint: install `clinspector>=2.4.1` or make `uv` available on PATH)"
         )));
     }
     Manifest::load(out_path)
@@ -438,6 +504,54 @@ pub fn doctor(bin_dir: &Path) -> Result<Vec<DoctorEntry>> {
         });
     }
     Ok(reports)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn detects_uv_tool_share_path_and_sh_trampoline() {
+        let tmp = TempDir::new().unwrap();
+        let fake_py_dir = tmp
+            .path()
+            .join("share")
+            .join("uv")
+            .join("tools")
+            .join("demo")
+            .join("bin");
+        std::fs::create_dir_all(&fake_py_dir).unwrap();
+        let fake_py = fake_py_dir.join("python");
+        std::fs::write(&fake_py, "").unwrap();
+
+        // Direct shebang containing `/share/` must NOT be mistaken for `/sh`
+        let direct_script = tmp.path().join("direct_cli");
+        std::fs::write(
+            &direct_script,
+            format!("#!{}\nimport sys\n", fake_py.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            detect_python_for_script(&direct_script),
+            fake_py.to_string_lossy()
+        );
+
+        // `#!/bin/sh` + `'''exec' "/path/to/python" "$0" "$@"` trampoline
+        let tramp_script = tmp.path().join("tramp_cli");
+        std::fs::write(
+            &tramp_script,
+            format!(
+                "#!/bin/sh\n'''exec' \"{}\" \"$0\" \"$@\"\n' '''\n",
+                fake_py.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            detect_python_for_script(&tramp_script),
+            fake_py.to_string_lossy()
+        );
+    }
 }
 
 /// List all wrapped commands whose manifests exist under `<bin_dir>/../share/clapshim/`.
