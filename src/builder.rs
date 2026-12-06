@@ -1,0 +1,506 @@
+use clap::builder::{PossibleValuesParser, ValueParser};
+use clap::{Arg, ArgAction, ArgMatches, Command, ValueHint};
+use serde_json::{Map, Value};
+
+use crate::manifest::{CommandSpec, Manifest, Nargs, ParamSpec};
+
+const NEG_PREFIX: &str = "__clapshim_neg_";
+
+/// Build a dynamic `clap::Command` tree from a `Manifest`.
+pub fn build_command(manifest: &Manifest) -> Command {
+    let mut cmd = build_subcommand(&manifest.command, manifest.version.as_deref());
+    cmd = cmd.name(manifest.name.clone());
+    cmd
+}
+
+fn build_subcommand(spec: &CommandSpec, version: Option<&str>) -> Command {
+    let mut cmd = Command::new(spec.name.clone());
+
+    if !spec.description.is_empty() {
+        let trimmed = spec.description.trim();
+        if let Some((first_para, _)) = trimmed.split_once("\n\n") {
+            let short = first_para.split_whitespace().collect::<Vec<_>>().join(" ");
+            cmd = cmd.about(short).long_about(trimmed.to_string());
+        } else {
+            cmd = cmd.about(trimmed.to_string());
+        }
+    }
+    if let Some(epilog) = &spec.epilog
+        && !epilog.is_empty()
+    {
+        cmd = cmd.after_help(epilog.clone());
+    }
+    if spec.hidden {
+        cmd = cmd.hide(true);
+    }
+
+    let uses_version_flag = spec
+        .params
+        .iter()
+        .any(|p| p.opts.iter().any(|o| o == "-V" || o == "--version"));
+    if let Some(v) = version
+        && !uses_version_flag
+    {
+        cmd = cmd.version(v.to_string());
+    }
+
+    let uses_short_h = spec.params.iter().any(|p| p.opts.iter().any(|o| o == "-h"));
+    if uses_short_h {
+        cmd = cmd.disable_help_flag(true).arg(
+            Arg::new("help")
+                .long("help")
+                .action(ArgAction::Help)
+                .help("Print help"),
+        );
+    }
+
+    for param in &spec.params {
+        for arg in build_args(param) {
+            cmd = cmd.arg(arg);
+        }
+    }
+
+    if !spec.subcommands.is_empty() {
+        for sub in spec.subcommands.values() {
+            cmd = cmd.subcommand(build_subcommand(sub, None));
+        }
+        if !spec.has_callback {
+            cmd = cmd.subcommand_required(true).arg_required_else_help(true);
+        }
+    }
+
+    cmd
+}
+
+fn neg_arg_id(name: &str) -> String {
+    format!("{NEG_PREFIX}{name}")
+}
+
+fn apply_opt_flags(mut arg: Arg, opts: &[String]) -> Arg {
+    let mut has_short = false;
+    let mut has_long = false;
+    for opt in opts {
+        if let Some(long_name) = opt.strip_prefix("--") {
+            if !has_long {
+                arg = arg.long(long_name.to_string());
+                has_long = true;
+            } else {
+                arg = arg.visible_alias(long_name.to_string());
+            }
+        } else if let Some(short_str) = opt.strip_prefix('-')
+            && short_str.chars().count() == 1
+            && let Some(ch) = short_str.chars().next()
+        {
+            if !has_short {
+                arg = arg.short(ch);
+                has_short = true;
+            } else {
+                arg = arg.visible_short_alias(ch);
+            }
+        }
+    }
+    arg
+}
+
+fn build_args(param: &ParamSpec) -> Vec<Arg> {
+    let mut out = Vec::new();
+    let is_positional = param.param_type_name == "argument" || param.opts.is_empty();
+
+    let mut arg = Arg::new(param.name.clone());
+    if !is_positional {
+        arg = apply_opt_flags(arg, &param.opts);
+    }
+
+    if let Some(help) = &param.help
+        && !help.is_empty()
+    {
+        arg = arg.help(help.clone());
+    }
+    if param.hidden {
+        arg = arg.hide(true);
+    }
+    if let Some(mv) = &param.metavar
+        && !mv.is_empty()
+    {
+        arg = arg.value_name(mv.clone());
+    }
+    if let Some(ev) = &param.envvar
+        && !ev.is_empty()
+    {
+        arg = arg.env(ev.clone());
+    }
+
+    let has_secondary = param.is_flag && !param.count && !param.secondary_opts.is_empty();
+    let neg_id = neg_arg_id(&param.name);
+
+    if param.count {
+        arg = arg.action(ArgAction::Count);
+    } else if param.is_flag {
+        arg = arg.action(ArgAction::SetTrue);
+        if has_secondary {
+            arg = arg.overrides_with(neg_id.clone());
+        }
+    } else {
+        arg = configure_value_arg(arg, param);
+    }
+
+    out.push(arg);
+
+    if has_secondary {
+        let mut neg = Arg::new(neg_id)
+            .action(ArgAction::SetTrue)
+            .overrides_with(param.name.clone());
+        neg = apply_opt_flags(neg, &param.secondary_opts);
+        if param.hidden {
+            neg = neg.hide(true);
+        }
+        out.push(neg);
+    }
+
+    out
+}
+
+fn configure_value_arg(mut arg: Arg, param: &ParamSpec) -> Arg {
+    if param.multiple {
+        arg = arg.action(ArgAction::Append);
+    } else {
+        arg = arg.action(ArgAction::Set);
+    }
+
+    if let Some(nargs) = &param.nargs {
+        match nargs {
+            Nargs::Int(n) if *n < 0 => {
+                arg = arg.num_args(0..);
+            }
+            Nargs::Int(n) if *n > 1 => {
+                arg = arg.num_args(*n as usize);
+            }
+            Nargs::Str(s) => match s.as_str() {
+                "*" => arg = arg.num_args(0..),
+                "+" => arg = arg.num_args(1..),
+                "?" => arg = arg.num_args(0..=1),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    if param.required && param.default.is_none() {
+        arg = arg.required(true);
+    }
+
+    if let Some(choices) = &param.choices
+        && !choices.is_empty()
+    {
+        arg = arg.value_parser(PossibleValuesParser::new(choices.clone()));
+    } else if let Some(vt) = &param.value_type {
+        match vt.as_str() {
+            "int" => {
+                arg = arg.value_parser(clap::value_parser!(i64));
+            }
+            "float" => {
+                arg = arg.value_parser(clap::value_parser!(f64));
+            }
+            "path" => {
+                arg = arg.value_hint(ValueHint::AnyPath);
+            }
+            "file" => {
+                arg = arg.value_hint(ValueHint::FilePath);
+            }
+            "directory" | "dir" => {
+                arg = arg.value_hint(ValueHint::DirPath);
+            }
+            _ => {
+                arg = arg.value_parser(ValueParser::string());
+            }
+        }
+    }
+
+    if let Some(def) = &param.default
+        && !param.multiple
+        && let Some(def_str) = default_display_str(def)
+    {
+        arg = arg.default_value(def_str);
+    }
+
+    arg
+}
+
+fn default_display_str(value: &Value) -> Option<String> {
+    match value {
+        Value::Null | Value::Array(_) | Value::Object(_) => None,
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) => Some(s.clone()),
+    }
+}
+
+/// Walk `ArgMatches` and `CommandSpec` in lockstep to locate the matched leaf command and matches.
+pub fn resolve_matched<'a>(
+    spec: &'a CommandSpec,
+    matches: &'a ArgMatches,
+) -> (&'a CommandSpec, &'a ArgMatches) {
+    if let Some((sub_name, sub_matches)) = matches.subcommand()
+        && let Some(sub_spec) = spec.subcommands.get(sub_name)
+    {
+        return resolve_matched(sub_spec, sub_matches);
+    }
+    (spec, matches)
+}
+
+/// Extract parsed argument values for direct Python dispatch as a JSON object.
+pub fn extract_kwargs(spec: &CommandSpec, matches: &ArgMatches) -> Map<String, Value> {
+    let mut kwargs = Map::new();
+    for param in &spec.params {
+        if !param.expose_value {
+            continue;
+        }
+        let val = extract_param_value(param, matches);
+        kwargs.insert(param.name.clone(), val);
+    }
+    kwargs
+}
+
+fn extract_param_value(param: &ParamSpec, matches: &ArgMatches) -> Value {
+    if param.count {
+        let count = matches.get_count(&param.name);
+        if count > 0 {
+            return Value::Number(u64::from(count).into());
+        }
+        return param
+            .default
+            .clone()
+            .unwrap_or_else(|| Value::Number(0.into()));
+    }
+
+    if param.is_flag {
+        let neg_id = neg_arg_id(&param.name);
+        if !param.secondary_opts.is_empty() && matches.get_flag(&neg_id) {
+            return Value::Bool(false);
+        }
+        if matches.get_flag(&param.name) {
+            return Value::Bool(true);
+        }
+        return param.default.clone().unwrap_or(Value::Bool(false));
+    }
+
+    let is_multi = param.multiple
+        || matches!(
+            &param.nargs,
+            Some(Nargs::Int(n)) if *n != 1
+        )
+        || matches!(
+            &param.nargs,
+            Some(Nargs::Str(s)) if s == "*" || s == "+"
+        );
+
+    let has_choices = param.choices.as_ref().is_some_and(|c| !c.is_empty());
+    let vt = if has_choices {
+        "str"
+    } else {
+        param.value_type.as_deref().unwrap_or("str")
+    };
+
+    if is_multi {
+        let items: Option<Vec<Value>> = match vt {
+            "int" => matches
+                .get_many::<i64>(&param.name)
+                .map(|vals| vals.map(|v| Value::Number((*v).into())).collect()),
+            "float" => matches.get_many::<f64>(&param.name).map(|vals| {
+                vals.filter_map(|v| serde_json::Number::from_f64(*v).map(Value::Number))
+                    .collect()
+            }),
+            _ => matches
+                .get_many::<String>(&param.name)
+                .map(|vals| vals.map(|v| Value::String(v.clone())).collect()),
+        };
+        if let Some(list) = items {
+            return Value::Array(list);
+        }
+        return param
+            .default
+            .clone()
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+    }
+
+    match vt {
+        "int" => matches
+            .get_one::<i64>(&param.name)
+            .map(|v| Value::Number((*v).into()))
+            .or_else(|| param.default.clone())
+            .unwrap_or(Value::Null),
+        "float" => matches
+            .get_one::<f64>(&param.name)
+            .and_then(|v| serde_json::Number::from_f64(*v).map(Value::Number))
+            .or_else(|| param.default.clone())
+            .unwrap_or(Value::Null),
+        _ => matches
+            .get_one::<String>(&param.name)
+            .map(|v| Value::String(v.clone()))
+            .or_else(|| param.default.clone())
+            .unwrap_or(Value::Null),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{DispatchSpec, Entrypoint};
+    use std::collections::BTreeMap;
+
+    fn sample_manifest() -> Manifest {
+        let mut subcommands = BTreeMap::new();
+        subcommands.insert(
+            "build".to_string(),
+            CommandSpec {
+                name: "build".to_string(),
+                description: "Build docs".to_string(),
+                usage: String::new(),
+                epilog: None,
+                deprecated: false,
+                hidden: false,
+                has_callback: true,
+                dispatch: DispatchSpec::Direct {
+                    module: "demo.build".to_string(),
+                    qualname: "run_build".to_string(),
+                    coercions: BTreeMap::from([("out".to_string(), "path".to_string())]),
+                },
+                params: vec![
+                    ParamSpec {
+                        name: "out".to_string(),
+                        param_type_name: "argument".to_string(),
+                        opts: vec![],
+                        secondary_opts: vec![],
+                        help: Some("Output dir".to_string()),
+                        default: None,
+                        envvar: None,
+                        value_type: Some("path".to_string()),
+                        required: true,
+                        is_flag: false,
+                        flag_value: false,
+                        count: false,
+                        multiple: false,
+                        nargs: Some(Nargs::Int(1)),
+                        hidden: false,
+                        metavar: None,
+                        choices: None,
+                        is_eager: false,
+                        expose_value: true,
+                    },
+                    ParamSpec {
+                        name: "strict".to_string(),
+                        param_type_name: "option".to_string(),
+                        opts: vec!["--strict".to_string()],
+                        secondary_opts: vec!["--no-strict".to_string()],
+                        help: Some("Fail on warnings".to_string()),
+                        default: Some(Value::Bool(true)),
+                        envvar: None,
+                        value_type: Some("bool".to_string()),
+                        required: false,
+                        is_flag: true,
+                        flag_value: true,
+                        count: false,
+                        multiple: false,
+                        nargs: None,
+                        hidden: false,
+                        metavar: None,
+                        choices: None,
+                        is_eager: false,
+                        expose_value: true,
+                    },
+                    ParamSpec {
+                        name: "jobs".to_string(),
+                        param_type_name: "option".to_string(),
+                        opts: vec!["-j".to_string(), "--jobs".to_string()],
+                        secondary_opts: vec![],
+                        help: Some("Parallel jobs".to_string()),
+                        default: Some(Value::Number(4.into())),
+                        envvar: None,
+                        value_type: Some("int".to_string()),
+                        required: false,
+                        is_flag: false,
+                        flag_value: false,
+                        count: false,
+                        multiple: false,
+                        nargs: Some(Nargs::Int(1)),
+                        hidden: false,
+                        metavar: None,
+                        choices: None,
+                        is_eager: false,
+                        expose_value: true,
+                    },
+                    ParamSpec {
+                        name: "verbose".to_string(),
+                        param_type_name: "option".to_string(),
+                        opts: vec!["-v".to_string()],
+                        secondary_opts: vec![],
+                        help: Some("Verbosity".to_string()),
+                        default: Some(Value::Number(0.into())),
+                        envvar: None,
+                        value_type: Some("int".to_string()),
+                        required: false,
+                        is_flag: true,
+                        flag_value: true,
+                        count: true,
+                        multiple: false,
+                        nargs: None,
+                        hidden: false,
+                        metavar: None,
+                        choices: None,
+                        is_eager: false,
+                        expose_value: true,
+                    },
+                ],
+                subcommands: BTreeMap::new(),
+            },
+        );
+        Manifest {
+            schema_version: 1,
+            name: "demo".to_string(),
+            version: Some("1.0.0".to_string()),
+            python: "python3".to_string(),
+            entrypoint: Entrypoint {
+                module: "demo.cli".to_string(),
+                attr: "main".to_string(),
+            },
+            watched_files: vec![],
+            command: CommandSpec {
+                name: "demo".to_string(),
+                description: "Demo CLI".to_string(),
+                usage: String::new(),
+                epilog: None,
+                deprecated: false,
+                hidden: false,
+                has_callback: false,
+                dispatch: DispatchSpec::Passthrough,
+                params: vec![],
+                subcommands,
+            },
+        }
+    }
+
+    #[test]
+    fn builds_command_and_extracts_kwargs_including_negated_flag_and_count() {
+        let manifest = sample_manifest();
+        let cmd = build_command(&manifest);
+        let matches = cmd
+            .try_get_matches_from(["demo", "build", "dist", "--no-strict", "-j", "8", "-vv"])
+            .expect("valid args");
+        let (leaf, leaf_matches) = resolve_matched(&manifest.command, &matches);
+        assert_eq!(leaf.name, "build");
+        let kwargs = extract_kwargs(leaf, leaf_matches);
+        assert_eq!(kwargs.get("out"), Some(&Value::String("dist".to_string())));
+        assert_eq!(kwargs.get("strict"), Some(&Value::Bool(false)));
+        assert_eq!(kwargs.get("jobs"), Some(&Value::Number(8.into())));
+        assert_eq!(kwargs.get("verbose"), Some(&Value::Number(2.into())));
+    }
+
+    #[test]
+    fn renders_help_without_python() {
+        let manifest = sample_manifest();
+        let mut cmd = build_command(&manifest);
+        let help = cmd.render_help().to_string();
+        assert!(help.contains("Demo CLI"));
+        assert!(help.contains("build"));
+    }
+}

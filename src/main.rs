@@ -1,0 +1,363 @@
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use clap_complete::Shell;
+
+use clapshim::codegen;
+use clapshim::manifest::{CommandSpec, DispatchSpec, Manifest, manifest_path_for};
+use clapshim::wrap::{self, WrapOptions};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "clapshim",
+    version,
+    about = "Instant native Rust clap frontend & shell-completion shim for any Python CLI"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Wrap an installed Python CLI with a native clapshim symlink
+    Wrap {
+        /// Installed command name (e.g. mknodes, poetry)
+        command: String,
+        /// Explicit bin directory containing the command (defaults to PATH lookup)
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+        /// Explicit Python interpreter to run clinspector with
+        #[arg(long)]
+        python: Option<String>,
+        /// Explicit `module:attr` pointing to the CLI app object
+        #[arg(long)]
+        app: Option<String>,
+        /// Disable direct lazy dispatch (always pass through to Python entrypoint)
+        #[arg(long)]
+        no_direct: bool,
+        /// Overwrite an existing wrap
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Restore the original Python CLI script and remove its manifest
+    Unwrap {
+        /// Wrapped command name
+        command: String,
+        /// Explicit bin directory containing the command (defaults to PATH lookup)
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+    },
+    /// Refresh manifest(s) after editing or upgrading a wrapped Python CLI
+    Refresh {
+        /// Wrapped command name (omit with `--all` to refresh every wrapped command)
+        command: Option<String>,
+        /// Refresh all wrapped commands in the bin directory
+        #[arg(long)]
+        all: bool,
+        /// Explicit bin directory (defaults to PATH lookup / current executable dir)
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+        /// Disable direct lazy dispatch
+        #[arg(long)]
+        no_direct: bool,
+    },
+    /// List wrapped commands and their dispatch / staleness status
+    List {
+        /// Explicit bin directory (defaults to current executable dir)
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+    },
+    /// Print native shell completions for a wrapped command (or a manifest file)
+    Completions {
+        /// Wrapped command name or path to a manifest JSON file
+        target: String,
+        /// Target shell
+        #[arg(value_enum)]
+        shell: Shell,
+        /// Explicit bin directory for resolving wrapped command manifests
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+    },
+    /// Run a manifest JSON directly without symlinking (great for testing)
+    Run {
+        /// Path to manifest JSON file
+        manifest: PathBuf,
+        /// Arguments forwarded to the wrapped CLI
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Generate (and optionally compile) a standalone Rust crate embedding a manifest
+    Compile {
+        /// Wrapped command name or path to a manifest JSON file
+        target: String,
+        /// Output directory for the generated Cargo project
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Also run `cargo build --release` in the generated directory
+        #[arg(long)]
+        build: bool,
+        /// Explicit bin directory for resolving wrapped command manifests
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+    },
+}
+
+fn invoked_name() -> Option<String> {
+    let arg0 = std::env::args().next()?;
+    let file_name = Path::new(&arg0).file_name()?.to_string_lossy();
+    Some(
+        file_name
+            .strip_suffix(".exe")
+            .unwrap_or(&file_name)
+            .to_string(),
+    )
+}
+
+fn resolve_bin_dir(explicit: Option<&Path>) -> PathBuf {
+    if let Some(dir) = explicit {
+        return dir.to_path_buf();
+    }
+    if let Ok(venv) = std::env::var("VIRTUAL_ENV") {
+        let candidate = PathBuf::from(&venv).join("bin");
+        if candidate.is_dir() {
+            return candidate;
+        }
+        let scripts = PathBuf::from(&venv).join("Scripts");
+        if scripts.is_dir() {
+            return scripts;
+        }
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn load_target_manifest(
+    target: &str,
+    bin_dir: Option<&Path>,
+) -> clapshim::manifest::Result<Manifest> {
+    let as_path = Path::new(target);
+    if as_path.is_file() {
+        return Manifest::load(as_path);
+    }
+    if let Some(dir) = bin_dir {
+        let candidate = manifest_path_for(dir, target);
+        if candidate.is_file() {
+            return Manifest::load(&candidate);
+        }
+    }
+    if let Ok(found) = wrap::find_command_in_path(target)
+        && let Some(dir) = found.parent()
+    {
+        let candidate = manifest_path_for(dir, target);
+        if candidate.is_file() {
+            return Manifest::load(&candidate);
+        }
+    }
+    let dir = resolve_bin_dir(bin_dir);
+    Manifest::load(&manifest_path_for(&dir, target))
+}
+
+fn count_dispatch_modes(spec: &CommandSpec) -> (usize, usize) {
+    let mut direct = 0;
+    let mut passthrough = 0;
+    if spec.subcommands.is_empty() {
+        match spec.dispatch {
+            DispatchSpec::Direct { .. } => direct += 1,
+            DispatchSpec::Passthrough => passthrough += 1,
+        }
+    } else {
+        for sub in spec.subcommands.values() {
+            let (d, p) = count_dispatch_modes(sub);
+            direct += d;
+            passthrough += p;
+        }
+    }
+    (direct, passthrough)
+}
+
+fn main() -> ExitCode {
+    // Multicall check: if invoked via a symlink whose basename isn't `clapshim`, act as that CLI!
+    if let Some(prog) = invoked_name()
+        && prog != "clapshim"
+    {
+        return run_multicall(&prog);
+    }
+
+    let cli = Cli::parse();
+    match run_management(cli) {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("clapshim: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_multicall(prog: &str) -> ExitCode {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    // Resolve manifest relative to the symlink location (argv[0] on PATH or literal path),
+    // NOT canonicalized current_exe() which points to the shared `clapshim` binary!
+    let invoked_path = std::env::args().next().map(PathBuf::from).and_then(|p| {
+        if p.parent().is_some_and(|d| !d.as_os_str().is_empty()) {
+            Some(p)
+        } else {
+            wrap::find_command_in_path(prog).ok()
+        }
+    });
+
+    let manifest_path = invoked_path
+        .as_deref()
+        .and_then(Path::parent)
+        .map(|dir| manifest_path_for(dir, prog))
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let dir = resolve_bin_dir(None);
+            let p = manifest_path_for(&dir, prog);
+            p.is_file().then_some(p)
+        });
+
+    let Some(path) = manifest_path else {
+        eprintln!(
+            "clapshim: no manifest found for '{prog}' (run `clapshim wrap {prog}` or `clapshim unwrap {prog}`)"
+        );
+        return ExitCode::from(1);
+    };
+
+    match Manifest::load(&path) {
+        Ok(manifest) => clapshim::dispatch_manifest(&manifest, &raw_args),
+        Err(err) => {
+            eprintln!("clapshim: failed to load {}: {err}", path.display());
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
+    match cli.command {
+        Commands::Wrap {
+            command,
+            bin_dir,
+            python,
+            app,
+            no_direct,
+            force,
+        } => {
+            let (manifest_path, manifest) = wrap::wrap_command(WrapOptions {
+                cmd_name: &command,
+                bin_dir: bin_dir.as_deref(),
+                python: python.as_deref(),
+                app_spec: app.as_deref(),
+                allow_direct: !no_direct,
+                force,
+            })?;
+            let (direct, passthrough) = count_dispatch_modes(&manifest.command);
+            println!(
+                "Wrapped '{}' -> {} (commands: {} direct, {} passthrough)",
+                manifest.name,
+                manifest_path.display(),
+                direct,
+                passthrough
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Unwrap { command, bin_dir } => {
+            let restored = wrap::unwrap_command(&command, bin_dir.as_deref())?;
+            println!("Restored original '{}'", restored.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Refresh {
+            command,
+            all,
+            bin_dir,
+            no_direct,
+        } => {
+            if all {
+                let dir = resolve_bin_dir(bin_dir.as_deref());
+                for (_, manifest) in wrap::list_wrapped(&dir)? {
+                    let (mp, updated) = wrap::wrap_command(WrapOptions {
+                        cmd_name: &manifest.name,
+                        bin_dir: Some(&dir),
+                        python: Some(&manifest.python),
+                        app_spec: None,
+                        allow_direct: !no_direct,
+                        force: true,
+                    })?;
+                    println!("Refreshed '{}' -> {}", updated.name, mp.display());
+                }
+                Ok(ExitCode::SUCCESS)
+            } else if let Some(cmd) = command {
+                let (mp, updated) = wrap::wrap_command(WrapOptions {
+                    cmd_name: &cmd,
+                    bin_dir: bin_dir.as_deref(),
+                    python: None,
+                    app_spec: None,
+                    allow_direct: !no_direct,
+                    force: true,
+                })?;
+                println!("Refreshed '{}' -> {}", updated.name, mp.display());
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Err(clapshim::manifest::Error::Message(
+                    "specify a command name or `--all`".to_string(),
+                ))
+            }
+        }
+        Commands::List { bin_dir } => {
+            let dir = resolve_bin_dir(bin_dir.as_deref());
+            let items = wrap::list_wrapped(&dir)?;
+            if items.is_empty() {
+                println!("No wrapped commands found for {}", dir.display());
+                return Ok(ExitCode::SUCCESS);
+            }
+            for (_, manifest) in items {
+                let (direct, passthrough) = count_dispatch_modes(&manifest.command);
+                let status = if manifest.is_stale() {
+                    "stale"
+                } else {
+                    "fresh"
+                };
+                println!(
+                    "{:<20} {:<10} {:<7} ({} direct, {} passthrough)",
+                    manifest.name,
+                    manifest.version.as_deref().unwrap_or("-"),
+                    status,
+                    direct,
+                    passthrough
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Completions {
+            target,
+            shell,
+            bin_dir,
+        } => {
+            let manifest = load_target_manifest(&target, bin_dir.as_deref())?;
+            wrap::print_completions(&manifest, shell);
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Run { manifest, args } => {
+            let m = Manifest::load(&manifest)?;
+            Ok(clapshim::dispatch_manifest(&m, &args))
+        }
+        Commands::Compile {
+            target,
+            out,
+            build,
+            bin_dir,
+        } => {
+            let manifest = load_target_manifest(&target, bin_dir.as_deref())?;
+            codegen::generate_standalone_project(&manifest, &out, build)?;
+            println!(
+                "Generated standalone crate for '{}' in {}",
+                manifest.name,
+                out.display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}

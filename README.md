@@ -1,0 +1,65 @@
+# `clapshim`
+
+Instant native Rust [`clap`](https://docs.rs/clap) frontend, argument validator, and shell-completion
+shim for **any Python CLI** (Typer, Click, Cleo, Cappa, Cyclopts, argparse), powered by
+[`clinspector`](https://github.com/phil65/clinspector).
+
+## Why?
+
+Python CLIs often take **300–800 ms** just to print `--help`, reject a typo'd flag, or answer a
+`<Tab>` shell completion — because the entrypoint eagerly imports the whole app before parsing args.
+
+`clapshim` introspects an installed Python CLI once via `clinspector` into a tiny JSON manifest and
+installs a BusyBox-style multicall symlink to a single prebuilt native Rust binary:
+
+- **`--help`, `--version`, validation errors, and shell completions**: served natively by Rust `clap`
+  in **~2–4 ms** — Python never starts.
+- **Hybrid command dispatch**:
+  - **Direct lazy dispatch**: eligible leaf commands (`str`/`int`/`float`/`bool`/`Path`/`Enum`) call
+    `module.func(**kwargs)` directly, skipping Click/Typer/Rich entirely.
+  - **Lossless pass-through**: commands with Click `Context`, group callbacks, option callbacks, or
+    custom `ParamType`s automatically `execvp()` the original Python entrypoint verbatim.
+- **Zero stale-help bugs in dev**: checks `mtime` of watched CLI source files (~50 µs) and falls
+  back to Python automatically if you edited a command.
+- **Optional standalone Rust codegen**: `clapshim compile` emits a single-binary Cargo crate with
+  the manifest embedded via `include_str!`.
+
+## Usage
+
+```bash
+# Wrap any installed Python CLI in your current venv / PATH
+clapshim wrap mknodes
+
+# Instant native --help (~2-4 ms, zero Python!)
+mknodes --help
+mknodes build --help
+
+# Generate instant native shell completions (bash, zsh, fish, powershell, elvish)
+clapshim completions mknodes zsh > _mknodes
+
+# Inspect wrapped commands and staleness
+clapshim list
+
+# Refresh manifests after upgrading or editing a CLI
+clapshim refresh --all
+
+# Restore the original Python console script cleanly
+clapshim unwrap mknodes
+
+# Emit (and optionally build) a standalone single-binary Rust shim
+clapshim compile mknodes --out ./mknodes-shim --build
+```
+
+### Environment Variables
+
+- `CLAPSHIM_PASSTHROUGH=1`: force pass-through to the original Python entrypoint.
+- `CLAPSHIM_NO_STALE_CHECK=1`: skip watched-file `mtime` checks.
+- `CLAPSHIM_DEBUG=1`: log fallback reasons to stderr.
+
+## Development
+
+```bash
+mbx fmt --all --check
+mbx clippy --all-targets -- -D warnings
+mbx test
+```

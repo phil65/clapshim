@@ -1,0 +1,189 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("unsupported manifest schema version {found} (expected {expected})")]
+    UnsupportedSchema { found: u32, expected: u32 },
+    #[error("manifest not found at {0}")]
+    ManifestNotFound(PathBuf),
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("{0}")]
+    Message(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Manifest {
+    pub schema_version: u32,
+    pub name: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    pub python: String,
+    pub entrypoint: Entrypoint,
+    #[serde(default)]
+    pub watched_files: Vec<WatchedFile>,
+    pub command: CommandSpec,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Entrypoint {
+    pub module: String,
+    pub attr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchedFile {
+    pub path: String,
+    pub mtime_ns: u128,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandSpec {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub usage: String,
+    #[serde(default)]
+    pub epilog: Option<String>,
+    #[serde(default)]
+    pub deprecated: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub has_callback: bool,
+    #[serde(default)]
+    pub dispatch: DispatchSpec,
+    #[serde(default)]
+    pub params: Vec<ParamSpec>,
+    #[serde(default)]
+    pub subcommands: BTreeMap<String, CommandSpec>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+pub enum DispatchSpec {
+    #[default]
+    Passthrough,
+    Direct {
+        module: String,
+        qualname: String,
+        #[serde(default)]
+        coercions: BTreeMap<String, String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Nargs {
+    Int(i64),
+    Str(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParamSpec {
+    pub name: String,
+    #[serde(default = "default_param_type_name")]
+    pub param_type_name: String,
+    #[serde(default)]
+    pub opts: Vec<String>,
+    #[serde(default)]
+    pub secondary_opts: Vec<String>,
+    #[serde(default)]
+    pub help: Option<String>,
+    #[serde(default)]
+    pub default: Option<Value>,
+    #[serde(default)]
+    pub envvar: Option<String>,
+    #[serde(rename = "type", default)]
+    pub value_type: Option<String>,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub is_flag: bool,
+    #[serde(default)]
+    pub flag_value: bool,
+    #[serde(default)]
+    pub count: bool,
+    #[serde(default)]
+    pub multiple: bool,
+    #[serde(default)]
+    pub nargs: Option<Nargs>,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub metavar: Option<String>,
+    #[serde(default)]
+    pub choices: Option<Vec<String>>,
+    #[serde(default)]
+    pub is_eager: bool,
+    #[serde(default = "default_true")]
+    pub expose_value: bool,
+}
+
+fn default_param_type_name() -> String {
+    "option".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Manifest {
+    pub fn load(path: &Path) -> Result<Self> {
+        if !path.is_file() {
+            return Err(Error::ManifestNotFound(path.to_path_buf()));
+        }
+        let raw = std::fs::read_to_string(path)?;
+        let manifest: Self = serde_json::from_str(&raw)?;
+        if manifest.schema_version != SUPPORTED_SCHEMA_VERSION {
+            return Err(Error::UnsupportedSchema {
+                found: manifest.schema_version,
+                expected: SUPPORTED_SCHEMA_VERSION,
+            });
+        }
+        Ok(manifest)
+    }
+
+    /// Returns `true` if any watched Python source file has changed since export.
+    pub fn is_stale(&self) -> bool {
+        for wf in &self.watched_files {
+            let Ok(meta) = std::fs::metadata(&wf.path) else {
+                return true;
+            };
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            let Ok(dur) = modified.duration_since(UNIX_EPOCH) else {
+                continue;
+            };
+            if dur.as_nanos() != wf.mtime_ns {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Resolve the default manifest path for a wrapped command living in `bin_dir`.
+///
+/// Layout: `<bin_dir>/../share/clapshim/<cmd_name>.json`
+pub fn manifest_path_for(bin_dir: &Path, cmd_name: &str) -> PathBuf {
+    bin_dir
+        .parent()
+        .unwrap_or(bin_dir)
+        .join("share")
+        .join("clapshim")
+        .join(format!("{cmd_name}.json"))
+}
