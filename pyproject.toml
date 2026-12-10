@@ -21,7 +21,7 @@ classifiers = [
   "Programming Language :: Python :: 3.15",
   "Topic :: Utilities",
 ]
-dependencies = ["clinspector>=2.2.0"]
+dependencies = ["clinspector>=2.5.0"]
 
 [project.urls]
 Homepage = "https://github.com/phil65/clapshim"
