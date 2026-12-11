@@ -221,6 +221,7 @@ fn build_test_manifest(py_dir: &Path, mod_path: &Path) -> Manifest {
         version: Some("2.3.4".to_string()),
         python: "python3".to_string(),
         original_script: None,
+        wrap_options: None,
         entrypoint: Entrypoint {
             module: "demo_cli_mod".to_string(),
             attr: "passthrough_main".to_string(),

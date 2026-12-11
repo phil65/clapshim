@@ -499,6 +499,7 @@ mod tests {
                 attr: "main".to_string(),
             },
             watched_files: vec![],
+            wrap_options: None,
             command: CommandSpec {
                 name: "demo".to_string(),
                 description: "Demo CLI".to_string(),

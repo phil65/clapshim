@@ -349,28 +349,19 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
             if all {
                 let dir = resolve_bin_dir(bin_dir.as_deref());
                 for (_, manifest) in wrap::list_wrapped(&dir)? {
-                    let (mp, updated) = wrap::wrap_command(WrapOptions {
-                        cmd_name: &manifest.name,
-                        bin_dir: Some(&dir),
-                        python: Some(&manifest.python),
-                        app_spec: None,
-                        allow_direct: !no_direct,
+                    let (mp, updated) = wrap::refresh_command(
+                        &manifest.name,
+                        Some(&dir),
+                        Some(&manifest.python),
+                        no_direct,
                         from_help,
-                        force: true,
-                    })?;
+                    )?;
                     println!("Refreshed '{}' -> {}", updated.name, mp.display());
                 }
                 Ok(ExitCode::SUCCESS)
             } else if let Some(cmd) = command {
-                let (mp, updated) = wrap::wrap_command(WrapOptions {
-                    cmd_name: &cmd,
-                    bin_dir: bin_dir.as_deref(),
-                    python: None,
-                    app_spec: None,
-                    allow_direct: !no_direct,
-                    from_help,
-                    force: true,
-                })?;
+                let (mp, updated) =
+                    wrap::refresh_command(&cmd, bin_dir.as_deref(), None, no_direct, from_help)?;
                 println!("Refreshed '{}' -> {}", updated.name, mp.display());
                 Ok(ExitCode::SUCCESS)
             } else {

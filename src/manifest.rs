@@ -36,6 +36,20 @@ pub struct Manifest {
     #[serde(default)]
     pub watched_files: Vec<WatchedFile>,
     pub command: CommandSpec,
+    /// Options `clapshim wrap` exported this manifest with (reused by `refresh`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap_options: Option<WrapRecord>,
+}
+
+/// The `wrap` options a manifest was exported with.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WrapRecord {
+    #[serde(default)]
+    pub app: Option<String>,
+    #[serde(default)]
+    pub no_direct: bool,
+    #[serde(default)]
+    pub from_help: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,6 +182,18 @@ impl Manifest {
         Ok(manifest)
     }
 
+    /// The options this manifest was wrapped with. Manifests written before they were recorded
+    /// count as `--no-direct` when a command says so in its passthrough reason.
+    pub fn recorded_wrap_options(&self) -> WrapRecord {
+        if let Some(record) = &self.wrap_options {
+            return record.clone();
+        }
+        WrapRecord {
+            no_direct: disabled_direct(&self.command),
+            ..WrapRecord::default()
+        }
+    }
+
     /// Returns `true` if any watched Python source file has changed since export.
     pub fn is_stale(&self) -> bool {
         for wf in &self.watched_files {
@@ -198,4 +224,9 @@ pub fn manifest_path_for(bin_dir: &Path, cmd_name: &str) -> PathBuf {
         .join("share")
         .join("clapshim")
         .join(format!("{cmd_name}.json"))
+}
+
+fn disabled_direct(spec: &CommandSpec) -> bool {
+    matches!(&spec.dispatch, DispatchSpec::Passthrough { reason: Some(r) } if r.contains("--no-direct"))
+        || spec.subcommands.values().any(disabled_direct)
 }

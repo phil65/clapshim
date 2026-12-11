@@ -6,7 +6,7 @@ use std::time::Instant;
 use clap_complete::Shell;
 
 use crate::builder;
-use crate::manifest::{Error, Manifest, Result, manifest_path_for};
+use crate::manifest::{Error, Manifest, Result, WrapRecord, manifest_path_for};
 
 const ORIG_SUFFIX: &str = ".clapshim-orig";
 
@@ -331,6 +331,11 @@ pub fn wrap_command(opts: WrapOptions<'_>) -> Result<(PathBuf, Manifest)> {
     )?;
     // Record backup script path so `--from-help` / opaque scripts can still exec via passthrough.
     manifest.original_script = Some(backup_path.to_string_lossy().into_owned());
+    manifest.wrap_options = Some(WrapRecord {
+        app: opts.app_spec.map(ToString::to_string),
+        no_direct: !opts.allow_direct,
+        from_help: opts.from_help,
+    });
     std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
 
     if !already_wrapped {
@@ -349,6 +354,37 @@ pub fn wrap_command(opts: WrapOptions<'_>) -> Result<(PathBuf, Manifest)> {
     install_shim_link(&current_exe, &target_path)?;
 
     Ok((manifest_path, manifest))
+}
+
+/// Re-export the manifest of a wrapped command with the options it was wrapped with; the
+/// `no_direct` / `from_help` flags given here are added to them.
+pub fn refresh_command(
+    cmd_name: &str,
+    bin_dir: Option<&Path>,
+    python: Option<&str>,
+    no_direct: bool,
+    from_help: bool,
+) -> Result<(PathBuf, Manifest)> {
+    let target_path = if let Some(dir) = bin_dir {
+        dir.join(cmd_name)
+    } else {
+        find_command_in_path(cmd_name)?
+    };
+    let dir = target_path.parent().ok_or_else(|| {
+        Error::Message(format!("invalid command path: {}", target_path.display()))
+    })?;
+    let recorded = Manifest::load(&manifest_path_for(dir, cmd_name))
+        .map(|m| m.recorded_wrap_options())
+        .unwrap_or_default();
+    wrap_command(WrapOptions {
+        cmd_name,
+        bin_dir: Some(dir),
+        python,
+        app_spec: recorded.app.as_deref(),
+        allow_direct: !(no_direct || recorded.no_direct),
+        from_help: from_help || recorded.from_help,
+        force: true,
+    })
 }
 
 fn install_shim_link(shim_exe: &Path, target_path: &Path) -> Result<()> {

@@ -19,6 +19,8 @@ Manifests (schema v1) are exported by `clinspector.synthesis.synth_clap`.
 - `src/lib.rs` — `dispatch_manifest*`; `dispatch_os_args` (multicall entry) passes arguments that are
   not valid Unicode straight to Python (`clap` can't parse them; `env::args()` would panic).
 - `src/wrap.rs` — `wrap` / `unwrap` / `refresh` / `list` / `completions` management commands.
+  `wrap` records its options (`--app`, `--no-direct`, `--from-help`) in the manifest's
+  `wrap_options`; `refresh` (also the background auto-refresh) reuses them.
 - `src/codegen.rs` — `compile` standalone Rust project emitter (`include_str!`).
 - `src/main.rs` — `argv[0]` multicall router + management CLI.
 - `tests/integration.rs` — end-to-end tests exercising `--help`, direct dispatch, passthrough, multicall symlinks, staleness fallback, completions, and codegen.
