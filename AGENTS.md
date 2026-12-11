@@ -13,6 +13,11 @@ Manifests (schema v1) are exported by `clinspector.synthesis.synth_clap`.
 - `src/manifest.rs` — Schema v1 serde models (`Manifest`, `CommandSpec`, `ParamSpec`, `DispatchSpec`) and `mtime` staleness check.
 - `src/builder.rs` — Dynamic `clap::Command` builder (using `clap`'s `string` feature) and resolved kwargs extractor for direct dispatch.
 - `src/exec.rs` — Unix `execvp` / Windows spawn for direct lazy dispatch and lossless passthrough.
+  Both Python snippets drop the cwd entry `python -c` adds to `sys.path` (a console script never
+  imports from the cwd). Passthrough exits like `sys.exit(main())`; direct dispatch mirrors Click's
+  standalone mode (return value ignored, `Exit` / `Abort` / `ClickException` -> exit code + message).
+- `src/lib.rs` — `dispatch_manifest*`; `dispatch_os_args` (multicall entry) passes arguments that are
+  not valid Unicode straight to Python (`clap` can't parse them; `env::args()` would panic).
 - `src/wrap.rs` — `wrap` / `unwrap` / `refresh` / `list` / `completions` management commands.
 - `src/codegen.rs` — `compile` standalone Rust project emitter (`include_str!`).
 - `src/main.rs` — `argv[0]` multicall router + management CLI.

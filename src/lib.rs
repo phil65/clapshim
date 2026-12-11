@@ -59,6 +59,32 @@ pub fn dispatch_manifest(manifest: &Manifest, raw_args: &[String]) -> ExitCode {
     dispatch_manifest_with_dir(manifest, raw_args, None)
 }
 
+/// Same as [`dispatch_manifest_with_dir`] for raw OS arguments (`std::env::args_os()`).
+///
+/// Arguments that are not valid Unicode (e.g. a Latin-1 file name on Unix) can't be parsed by
+/// the `clap` frontend, so they go to the Python entrypoint unchanged, like the original
+/// console script would receive them.
+pub fn dispatch_os_args(
+    manifest: &Manifest,
+    raw_args: &[std::ffi::OsString],
+    bin_dir: Option<&Path>,
+) -> ExitCode {
+    let utf8: Option<Vec<String>> = raw_args
+        .iter()
+        .map(|arg| arg.to_str().map(ToString::to_string))
+        .collect();
+    if let Some(args) = utf8 {
+        return dispatch_manifest_with_dir(manifest, &args, bin_dir);
+    }
+    match exec::exec_passthrough(manifest, raw_args) {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("clapshim: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 /// Same as [`dispatch_manifest`], also passing the originating `bin_dir` for optional
 /// background auto-refresh when `CLAPSHIM_AUTO_REFRESH=1`.
 pub fn dispatch_manifest_with_dir(

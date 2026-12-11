@@ -1,24 +1,36 @@
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::process::{Command as ProcessCommand, ExitCode};
 
 use serde_json::{Map, Value};
 
 use crate::manifest::{Error, Manifest, Result};
 
+// Both snippets first drop the working directory that `python -c` puts in front of
+// `sys.path` (unless safe-path mode already omits it): a console script never imports from
+// the cwd, and a stray `json.py` there must not replace the stdlib or the CLI's own modules.
 const PASSTHROUGH_SNIPPET: &str = r#"
-import importlib, sys
+import sys
+if not getattr(sys.flags, "safe_path", False) and sys.path and sys.path[0] == "":
+    del sys.path[0]
+import importlib
 mod_name, attr_path = sys.argv[1], sys.argv[2]
 sys.argv = sys.argv[3:]
 obj = importlib.import_module(mod_name)
 for part in attr_path.split("."):
     obj = getattr(obj, part)
-res = obj()
-if isinstance(res, int):
-    raise SystemExit(res)
+# Like the generated console script: `sys.exit(main())`
+raise SystemExit(obj())
 "#;
 
+// Direct dispatch calls a Click / Typer callback; it mirrors Click's standalone mode: the
+// return value is ignored (exit 0) and Click's exceptions end in their exit code and message
+// instead of a traceback.
 const DIRECT_DISPATCH_SNIPPET: &str = r#"
-import importlib, json, pathlib, sys
+import sys
+if not getattr(sys.flags, "safe_path", False) and sys.path and sys.path[0] == "":
+    del sys.path[0]
+import importlib, json, pathlib
 mod_name, qualname, raw_kwargs, raw_coercions = sys.argv[1:5]
 kwargs = json.loads(raw_kwargs)
 coercions = json.loads(raw_coercions)
@@ -46,16 +58,32 @@ for k, tag in coercions.items():
 obj = importlib.import_module(mod_name)
 for part in qualname.split("."):
     obj = getattr(obj, part)
-res = obj(**kwargs)
-if isinstance(res, int):
-    raise SystemExit(res)
+try:
+    obj(**kwargs)
+except (EOFError, KeyboardInterrupt):
+    print(file=sys.stderr)
+    print("Aborted!", file=sys.stderr)
+    raise SystemExit(1)
+except Exception as exc:
+    click_exc = sys.modules.get("click.exceptions")
+    if click_exc is None:
+        raise
+    if isinstance(exc, click_exc.Exit):
+        raise SystemExit(exc.exit_code)
+    if isinstance(exc, click_exc.Abort):
+        print("Aborted!", file=sys.stderr)
+        raise SystemExit(1)
+    if isinstance(exc, click_exc.ClickException):
+        exc.show()
+        raise SystemExit(exc.exit_code)
+    raise
 "#;
 
 /// Execute the original Python CLI entrypoint verbatim with the raw `argv`.
 ///
 /// If the manifest has no `entrypoint` module/attr (e.g. an opaque script wrapped via
 /// `--from-help`), executes `original_script` directly instead.
-pub fn exec_passthrough(manifest: &Manifest, raw_args: &[String]) -> Result<ExitCode> {
+pub fn exec_passthrough<S: AsRef<OsStr>>(manifest: &Manifest, raw_args: &[S]) -> Result<ExitCode> {
     if manifest.entrypoint.module.is_empty() || manifest.entrypoint.attr.is_empty() {
         if let Some(script) = &manifest.original_script {
             let mut cmd = ProcessCommand::new(script);

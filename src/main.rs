@@ -141,7 +141,7 @@ enum Commands {
 }
 
 fn invoked_name() -> Option<String> {
-    let arg0 = std::env::args().next()?;
+    let arg0 = std::env::args_os().next()?;
     let file_name = Path::new(&arg0).file_name()?.to_string_lossy();
     Some(
         file_name
@@ -264,10 +264,11 @@ fn main() -> ExitCode {
 }
 
 fn run_multicall(prog: &str) -> ExitCode {
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    // `args_os`: `args()` panics on arguments that are not valid Unicode
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     // Resolve manifest relative to the symlink location (argv[0] on PATH or literal path),
     // NOT canonicalized current_exe() which points to the shared `clapshim` binary!
-    let invoked_path = std::env::args().next().map(PathBuf::from).and_then(|p| {
+    let invoked_path = std::env::args_os().next().map(PathBuf::from).and_then(|p| {
         if p.parent().is_some_and(|d| !d.as_os_str().is_empty()) {
             Some(p)
         } else {
@@ -295,7 +296,7 @@ fn run_multicall(prog: &str) -> ExitCode {
 
     let origin_bin_dir = invoked_path.as_deref().and_then(Path::parent);
     match Manifest::load(&path) {
-        Ok(manifest) => clapshim::dispatch_manifest_with_dir(&manifest, &raw_args, origin_bin_dir),
+        Ok(manifest) => clapshim::dispatch_os_args(&manifest, &raw_args, origin_bin_dir),
         Err(err) => {
             eprintln!("clapshim: failed to load {}: {err}", path.display());
             ExitCode::from(1)
