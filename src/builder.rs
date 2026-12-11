@@ -1,5 +1,5 @@
 use clap::builder::styling::{AnsiColor, Effects, Styles};
-use clap::builder::{PossibleValuesParser, ValueParser};
+use clap::builder::{BoolishValueParser, PossibleValuesParser, ValueParser};
 use clap::{Arg, ArgAction, ArgMatches, Command, ValueHint};
 use serde_json::{Map, Value};
 
@@ -231,6 +231,10 @@ fn configure_value_arg(mut arg: Arg, param: &ParamSpec) -> Arg {
             "float" => {
                 arg = arg.value_parser(clap::value_parser!(f64));
             }
+            // Click's BOOL accepts the same words (1/0, true/false, t/f, yes/no, y/n, on/off)
+            "bool" => {
+                arg = arg.value_parser(BoolishValueParser::new());
+            }
             "path" => {
                 arg = arg.value_hint(ValueHint::AnyPath);
             }
@@ -309,7 +313,8 @@ fn extract_param_value(param: &ParamSpec, matches: &ArgMatches) -> Value {
             return Value::Bool(false);
         }
         if matches.get_flag(&param.name) {
-            return Value::Bool(true);
+            // Click passes `flag_value` (e.g. False for `--no-color` with default True)
+            return Value::Bool(param.flag_value || !param.secondary_opts.is_empty());
         }
         return param.default.clone().unwrap_or(Value::Bool(false));
     }
@@ -340,6 +345,9 @@ fn extract_param_value(param: &ParamSpec, matches: &ArgMatches) -> Value {
                 vals.filter_map(|v| serde_json::Number::from_f64(*v).map(Value::Number))
                     .collect()
             }),
+            "bool" => matches
+                .get_many::<bool>(&param.name)
+                .map(|vals| vals.map(|v| Value::Bool(*v)).collect()),
             _ => matches
                 .get_many::<String>(&param.name)
                 .map(|vals| vals.map(|v| Value::String(v.clone())).collect()),
@@ -362,6 +370,11 @@ fn extract_param_value(param: &ParamSpec, matches: &ArgMatches) -> Value {
         "float" => matches
             .get_one::<f64>(&param.name)
             .and_then(|v| serde_json::Number::from_f64(*v).map(Value::Number))
+            .or_else(|| param.default.clone())
+            .unwrap_or(Value::Null),
+        "bool" => matches
+            .get_one::<bool>(&param.name)
+            .map(|v| Value::Bool(*v))
             .or_else(|| param.default.clone())
             .unwrap_or(Value::Null),
         _ => matches
@@ -529,6 +542,60 @@ mod tests {
         assert_eq!(kwargs.get("strict"), Some(&Value::Bool(false)));
         assert_eq!(kwargs.get("jobs"), Some(&Value::Number(8.into())));
         assert_eq!(kwargs.get("verbose"), Some(&Value::Number(2.into())));
+    }
+
+    fn flag_and_bool_params() -> Vec<ParamSpec> {
+        let base = sample_manifest().command.subcommands["build"].params[1].clone();
+        vec![
+            // Click `--no-color`, "color", is_flag=True, flag_value=False, default=True
+            ParamSpec {
+                name: "color".to_string(),
+                opts: vec!["--no-color".to_string()],
+                secondary_opts: vec![],
+                default: Some(Value::Bool(true)),
+                flag_value: false,
+                ..base.clone()
+            },
+            // Click `--mode`, type=bool (a value option, not a flag)
+            ParamSpec {
+                name: "mode".to_string(),
+                opts: vec!["--mode".to_string()],
+                secondary_opts: vec![],
+                default: Some(Value::Bool(false)),
+                is_flag: false,
+                flag_value: false,
+                nargs: Some(Nargs::Int(1)),
+                ..base
+            },
+        ]
+    }
+
+    #[test]
+    fn flag_value_false_and_bool_options_reach_python_as_click_passes_them() {
+        // Failed before the fix: `--no-color` (flag_value=False) passed True, and a `type=bool`
+        // option passed the strings "true" / "false" (the default "false" is truthy in Python).
+        let mut manifest = sample_manifest();
+        let build = manifest.command.subcommands.get_mut("build").unwrap();
+        build.params = flag_and_bool_params();
+        let cases: [(&[&str], bool, bool); 4] = [
+            (&[], true, false),
+            (&["--no-color"], false, false),
+            (&["--mode", "yes"], true, true),
+            (&["--mode", "Off"], true, false),
+        ];
+        for (args, color, mode) in cases {
+            let argv = ["demo", "build"].iter().chain(args);
+            let matches = build_command(&manifest)
+                .try_get_matches_from(argv)
+                .expect("valid args");
+            let (leaf, leaf_matches) = resolve_matched(&manifest.command, &matches);
+            let kwargs = extract_kwargs(leaf, leaf_matches);
+            assert_eq!(kwargs["color"], Value::Bool(color), "{args:?}");
+            assert_eq!(kwargs["mode"], Value::Bool(mode), "{args:?}");
+        }
+        let bad =
+            build_command(&manifest).try_get_matches_from(["demo", "build", "--mode", "maybe"]);
+        assert!(bad.is_err());
     }
 
     #[test]
