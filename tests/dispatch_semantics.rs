@@ -94,6 +94,18 @@ fn write_manifest(dir: &Path) -> std::path::PathBuf {
                     "dispatch": {"mode": "direct", "module": "sem_mod", "qualname": "raises"},
                     "params": [{"name": "kind", "opts": ["--kind"], "default": "exit"}]
                 },
+                // An older clinspector marked Click feature switches (`--upper` / `--lower`
+                // both set `transform`) direct
+                "switch": {
+                    "name": "switch",
+                    "dispatch": {"mode": "direct", "module": "sem_mod", "qualname": "returns_int"},
+                    "params": [
+                        {"name": "transform", "opts": ["--upper"], "is_flag": true,
+                         "flag_value": true, "flag_value_json": "upper"},
+                        {"name": "transform", "opts": ["--lower"], "is_flag": true,
+                         "flag_value": true, "flag_value_json": "lower", "default": "lower"}
+                    ]
+                },
                 "pt": {
                     "name": "pt",
                     "dispatch": {"mode": "passthrough"},
@@ -249,4 +261,21 @@ fn passthrough_exits_like_the_console_script() {
     assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "fatal: boom");
     let ok = run(&manifest, tmp.path(), tmp.path(), &["pt", "x"]);
     assert_eq!(ok.status.code(), Some(0));
+}
+
+#[test]
+fn options_sharing_a_parameter_pass_through() {
+    // Failed before the fix: two options with one parameter name gave clap duplicate argument
+    // ids (a panic in debug builds), and direct dispatch could only pass one of them.
+    let tmp = TempDir::new().unwrap();
+    write_python_fixtures(tmp.path());
+    let manifest = write_manifest(tmp.path());
+
+    let out = run(&manifest, tmp.path(), tmp.path(), &["switch", "--upper"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "['semtool', 'switch', '--upper']"
+    );
 }

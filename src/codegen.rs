@@ -27,10 +27,12 @@ name = "{bin_name}"
 path = "src/main.rs"
 
 [dependencies]
-clapshim = "0.1"
+clapshim = "{clapshim_version}"
 serde_json = "1.0"
 "#,
         crate_name = crate_name,
+        // The library version that matches this manifest's schema and the template's API
+        clapshim_version = env!("CARGO_PKG_VERSION"),
         version = manifest.version.as_deref().unwrap_or("0.1.0"),
         bin_name = manifest.name,
     );
@@ -45,8 +47,9 @@ const EMBEDDED_MANIFEST: &str = include_str!("../manifest.json");
 fn main() -> ExitCode {
     let manifest: Manifest =
         serde_json::from_str(EMBEDDED_MANIFEST).expect("embedded manifest is valid JSON");
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    clapshim::dispatch_manifest(&manifest, &raw_args)
+    // `args_os`: `args` would panic on an argument that is not valid Unicode
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    clapshim::dispatch_os_args(&manifest, &raw_args, None)
 }
 "#;
     std::fs::write(out_dir.join("src").join("main.rs"), main_rs)?;
@@ -79,5 +82,31 @@ fn sanitize_crate_name(name: &str) -> String {
         "cli".to_string()
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_main_reads_os_args_from_the_matching_library_version() {
+        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "name": "demo",
+            "python": "python3",
+            "entrypoint": {"module": "demo", "attr": "main"},
+            "command": {"name": "demo"},
+        }))
+        .unwrap();
+        let out = tempfile::TempDir::new().unwrap();
+        generate_standalone_project(&manifest, out.path(), false).unwrap();
+        let main_rs = std::fs::read_to_string(out.path().join("src/main.rs")).unwrap();
+        // `std::env::args()` panics (exit 101) on a non-UTF-8 argument
+        assert!(!main_rs.contains("env::args()"));
+        assert!(main_rs.contains("clapshim::dispatch_os_args("));
+        let cargo_toml = std::fs::read_to_string(out.path().join("Cargo.toml")).unwrap();
+        let dep = format!("clapshim = \"{}\"", env!("CARGO_PKG_VERSION"));
+        assert!(cargo_toml.contains(&dep), "{cargo_toml}");
     }
 }

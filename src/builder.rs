@@ -1,11 +1,38 @@
 use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::builder::{BoolishValueParser, PossibleValuesParser, ValueParser};
 use clap::{Arg, ArgAction, ArgMatches, Command, ValueHint};
-use serde_json::{Map, Value};
+use serde_json::{Map, Number, Value};
 
 use crate::manifest::{CommandSpec, Manifest, Nargs, ParamSpec};
 
 const NEG_PREFIX: &str = "__clapshim_neg_";
+const DUP_SEP: &str = "__clapshim_dup_";
+
+/// The clap argument id of each parameter of `spec`, in order.
+///
+/// Click options may share one parameter (feature switches: `--upper` / `--lower` both set
+/// `transform`); clap needs unique ids, so repeats get a suffix.
+pub fn arg_ids(spec: &CommandSpec) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    spec.params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            if seen.insert(p.name.as_str()) {
+                p.name.clone()
+            } else {
+                format!("{}{DUP_SEP}{i}", p.name)
+            }
+        })
+        .collect()
+}
+
+/// Whether several parameters of `spec` set the same Python parameter. Such commands can't be
+/// dispatched directly (which option wins is Click's business): they pass through.
+pub fn has_shared_params(spec: &CommandSpec) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    !spec.params.iter().all(|p| seen.insert(p.name.as_str()))
+}
 
 /// Shared modern CLI color palette (matches `uv` / `cargo` style).
 pub fn clap_styles() -> Styles {
@@ -74,8 +101,8 @@ fn build_subcommand(spec: &CommandSpec, version: Option<&str>) -> Command {
         );
     }
 
-    for param in &spec.params {
-        for arg in build_args(param) {
+    for (param, id) in spec.params.iter().zip(arg_ids(spec)) {
+        for arg in build_args(param, &id) {
             cmd = cmd.arg(arg);
         }
     }
@@ -122,11 +149,11 @@ fn apply_opt_flags(mut arg: Arg, opts: &[String]) -> Arg {
     arg
 }
 
-fn build_args(param: &ParamSpec) -> Vec<Arg> {
+fn build_args(param: &ParamSpec, id: &str) -> Vec<Arg> {
     let mut out = Vec::new();
     let is_positional = param.param_type_name == "argument" || param.opts.is_empty();
 
-    let mut arg = Arg::new(param.name.clone());
+    let mut arg = Arg::new(id.to_string());
     if !is_positional {
         arg = apply_opt_flags(arg, &param.opts);
     }
@@ -156,7 +183,7 @@ fn build_args(param: &ParamSpec) -> Vec<Arg> {
     }
 
     let has_secondary = param.is_flag && !param.count && !param.secondary_opts.is_empty();
-    let neg_id = neg_arg_id(&param.name);
+    let neg_id = neg_arg_id(id);
 
     if param.count {
         arg = arg.action(ArgAction::Count);
@@ -174,7 +201,7 @@ fn build_args(param: &ParamSpec) -> Vec<Arg> {
     if has_secondary {
         let mut neg = Arg::new(neg_id)
             .action(ArgAction::SetTrue)
-            .overrides_with(param.name.clone());
+            .overrides_with(id.to_string());
         neg = apply_opt_flags(neg, &param.secondary_opts);
         if let Some(heading) = &param.help_heading
             && !heading.is_empty()
@@ -222,14 +249,23 @@ fn configure_value_arg(mut arg: Arg, param: &ParamSpec) -> Arg {
     if let Some(choices) = &param.choices
         && !choices.is_empty()
     {
-        arg = arg.value_parser(PossibleValuesParser::new(choices.clone()));
+        arg = arg
+            .value_parser(PossibleValuesParser::new(choices.clone()))
+            .ignore_case(!param.case_sensitive);
     } else if let Some(vt) = &param.value_type {
+        let range = NumRange::from_param(param);
         match vt.as_str() {
             "int" => {
-                arg = arg.value_parser(clap::value_parser!(i64));
+                arg = match range {
+                    Some(range) => arg.value_parser(move |s: &str| range.parse_int(s)),
+                    None => arg.value_parser(clap::value_parser!(i64)),
+                };
             }
             "float" => {
-                arg = arg.value_parser(clap::value_parser!(f64));
+                arg = match range {
+                    Some(range) => arg.value_parser(move |s: &str| range.parse_float(s)),
+                    None => arg.value_parser(clap::value_parser!(f64)),
+                };
             }
             // Click's BOOL accepts the same words (1/0, true/false, t/f, yes/no, y/n, on/off)
             "bool" => {
@@ -260,6 +296,100 @@ fn configure_value_arg(mut arg: Arg, param: &ParamSpec) -> Arg {
     arg
 }
 
+/// A numeric range checked like Click's `IntRange` / `FloatRange` (and Typer's `min` / `max`).
+#[derive(Debug, Clone)]
+struct NumRange {
+    min: Option<f64>,
+    max: Option<f64>,
+    min_open: bool,
+    max_open: bool,
+    clamp: bool,
+    /// Click's description of the range, e.g. `0<=x<10` or `x>=1` (bounds as declared).
+    label: String,
+}
+
+impl NumRange {
+    fn from_param(param: &ParamSpec) -> Option<Self> {
+        let bound = |n: &Option<Number>| n.as_ref().and_then(Number::as_f64);
+        let (min, max) = (bound(&param.min), bound(&param.max));
+        let op = |open: bool| if open { "<" } else { "<=" };
+        let label = match (&param.min, &param.max) {
+            (None, None) => return None,
+            (None, Some(hi)) => format!("x{}{hi}", op(param.max_open)),
+            (Some(lo), None) => format!("x{}{lo}", if param.min_open { ">" } else { ">=" }),
+            (Some(lo), Some(hi)) => {
+                format!("{lo}{}x{}{hi}", op(param.min_open), op(param.max_open))
+            }
+        };
+        Some(Self {
+            min,
+            max,
+            min_open: param.min_open,
+            max_open: param.max_open,
+            clamp: param.clamp,
+            label,
+        })
+    }
+
+    fn below_min(&self, v: f64) -> bool {
+        self.min
+            .is_some_and(|m| if self.min_open { v <= m } else { v < m })
+    }
+
+    fn above_max(&self, v: f64) -> bool {
+        self.max
+            .is_some_and(|m| if self.max_open { v >= m } else { v > m })
+    }
+
+    fn parse_int(&self, s: &str) -> Result<i64, String> {
+        let v: i64 = s
+            .trim()
+            .parse()
+            .map_err(|_| format!("'{s}' is not a valid integer."))?;
+        if self.clamp {
+            // Click clamps an open integer bound to the next integer inside the range
+            if let Some(min) = self.min
+                && self.below_min(v as f64)
+            {
+                return Ok(min as i64 + i64::from(self.min_open));
+            }
+            if let Some(max) = self.max
+                && self.above_max(v as f64)
+            {
+                return Ok(max as i64 - i64::from(self.max_open));
+            }
+        }
+        if self.below_min(v as f64) || self.above_max(v as f64) {
+            return Err(format!("{v} is not in the range {}.", self.label));
+        }
+        Ok(v)
+    }
+
+    fn parse_float(&self, s: &str) -> Result<f64, String> {
+        let v: f64 = s
+            .trim()
+            .parse()
+            .map_err(|_| format!("'{s}' is not a valid float."))?;
+        if self.clamp {
+            if let Some(min) = self.min
+                && self.below_min(v)
+            {
+                return Ok(min);
+            }
+            if let Some(max) = self.max
+                && self.above_max(v)
+            {
+                return Ok(max);
+            }
+        }
+        if self.below_min(v) || self.above_max(v) {
+            // `{:?}` prints like Python's float repr: `1.0`, not `1`
+            return Err(format!("{v:?} is not in the range {}.", self.label));
+        }
+        Ok(v)
+    }
+}
+
 fn default_display_str(value: &Value) -> Option<String> {
     match value {
         Value::Null | Value::Array(_) | Value::Object(_) => None,
@@ -285,19 +415,28 @@ pub fn resolve_matched<'a>(
 /// Extract parsed argument values for direct Python dispatch as a JSON object.
 pub fn extract_kwargs(spec: &CommandSpec, matches: &ArgMatches) -> Map<String, Value> {
     let mut kwargs = Map::new();
-    for param in &spec.params {
+    for (param, id) in spec.params.iter().zip(arg_ids(spec)) {
         if !param.expose_value {
             continue;
         }
-        let val = extract_param_value(param, matches);
+        let val = extract_param_value(param, &id, matches);
         kwargs.insert(param.name.clone(), val);
     }
     kwargs
 }
 
-fn extract_param_value(param: &ParamSpec, matches: &ArgMatches) -> Value {
+/// The choice a case-insensitive value stands for (Click passes the declared spelling).
+fn canonical_choice(param: &ParamSpec, value: &str) -> Value {
+    let canonical = (!param.case_sensitive)
+        .then_some(param.choices.as_ref())
+        .flatten()
+        .and_then(|choices| choices.iter().find(|c| c.eq_ignore_ascii_case(value)));
+    Value::String(canonical.map_or(value, String::as_str).to_string())
+}
+
+fn extract_param_value(param: &ParamSpec, id: &str, matches: &ArgMatches) -> Value {
     if param.count {
-        let count = matches.get_count(&param.name);
+        let count = matches.get_count(id);
         if count > 0 {
             return Value::Number(u64::from(count).into());
         }
@@ -308,15 +447,27 @@ fn extract_param_value(param: &ParamSpec, matches: &ArgMatches) -> Value {
     }
 
     if param.is_flag {
-        let neg_id = neg_arg_id(&param.name);
-        if !param.secondary_opts.is_empty() && matches.get_flag(&neg_id) {
+        // The value the flag stores when given; `flag_value_json` is missing in older manifests
+        let stored = param.flag_value_json.clone().filter(|v| !v.is_null());
+        let neg_id = neg_arg_id(id);
+        let is_switch = !param.secondary_opts.is_empty();
+        if is_switch && matches.get_flag(&neg_id) {
             return Value::Bool(false);
         }
-        if matches.get_flag(&param.name) {
-            // Click passes `flag_value` (e.g. False for `--no-color` with default True)
-            return Value::Bool(param.flag_value || !param.secondary_opts.is_empty());
+        if matches.get_flag(id) {
+            if is_switch {
+                return Value::Bool(true);
+            }
+            // Click passes `flag_value`: False for `--no-color` (default True), "upper" for
+            // `flag_value="upper"`
+            return stored.unwrap_or(Value::Bool(param.flag_value));
         }
-        return param.default.clone().unwrap_or(Value::Bool(false));
+        // An unset non-bool flag without a default is None in Click, a bool flag False
+        let unset = match stored {
+            Some(Value::Bool(_)) | None => Value::Bool(false),
+            Some(_) => Value::Null,
+        };
+        return param.default.clone().unwrap_or(unset);
     }
 
     let is_multi = param.multiple
@@ -339,18 +490,18 @@ fn extract_param_value(param: &ParamSpec, matches: &ArgMatches) -> Value {
     if is_multi {
         let items: Option<Vec<Value>> = match vt {
             "int" => matches
-                .get_many::<i64>(&param.name)
+                .get_many::<i64>(id)
                 .map(|vals| vals.map(|v| Value::Number((*v).into())).collect()),
-            "float" => matches.get_many::<f64>(&param.name).map(|vals| {
+            "float" => matches.get_many::<f64>(id).map(|vals| {
                 vals.filter_map(|v| serde_json::Number::from_f64(*v).map(Value::Number))
                     .collect()
             }),
             "bool" => matches
-                .get_many::<bool>(&param.name)
+                .get_many::<bool>(id)
                 .map(|vals| vals.map(|v| Value::Bool(*v)).collect()),
             _ => matches
-                .get_many::<String>(&param.name)
-                .map(|vals| vals.map(|v| Value::String(v.clone())).collect()),
+                .get_many::<String>(id)
+                .map(|vals| vals.map(|v| canonical_choice(param, v)).collect()),
         };
         if let Some(list) = items {
             return Value::Array(list);
@@ -363,23 +514,23 @@ fn extract_param_value(param: &ParamSpec, matches: &ArgMatches) -> Value {
 
     match vt {
         "int" => matches
-            .get_one::<i64>(&param.name)
+            .get_one::<i64>(id)
             .map(|v| Value::Number((*v).into()))
             .or_else(|| param.default.clone())
             .unwrap_or(Value::Null),
         "float" => matches
-            .get_one::<f64>(&param.name)
+            .get_one::<f64>(id)
             .and_then(|v| serde_json::Number::from_f64(*v).map(Value::Number))
             .or_else(|| param.default.clone())
             .unwrap_or(Value::Null),
         "bool" => matches
-            .get_one::<bool>(&param.name)
+            .get_one::<bool>(id)
             .map(|v| Value::Bool(*v))
             .or_else(|| param.default.clone())
             .unwrap_or(Value::Null),
         _ => matches
-            .get_one::<String>(&param.name)
-            .map(|v| Value::String(v.clone()))
+            .get_one::<String>(id)
+            .map(|v| canonical_choice(param, v))
             .or_else(|| param.default.clone())
             .unwrap_or(Value::Null),
     }
@@ -389,6 +540,7 @@ fn extract_param_value(param: &ParamSpec, matches: &ArgMatches) -> Value {
 mod tests {
     use super::*;
     use crate::manifest::{DispatchSpec, Entrypoint};
+    use serde_json::json;
     use std::collections::BTreeMap;
 
     fn sample_manifest() -> Manifest {
@@ -428,6 +580,13 @@ mod tests {
                         hidden: false,
                         metavar: None,
                         choices: None,
+                        case_sensitive: true,
+                        flag_value_json: None,
+                        min: None,
+                        max: None,
+                        min_open: false,
+                        max_open: false,
+                        clamp: false,
                         is_eager: false,
                         expose_value: true,
                     },
@@ -450,6 +609,13 @@ mod tests {
                         hidden: false,
                         metavar: None,
                         choices: None,
+                        case_sensitive: true,
+                        flag_value_json: None,
+                        min: None,
+                        max: None,
+                        min_open: false,
+                        max_open: false,
+                        clamp: false,
                         is_eager: false,
                         expose_value: true,
                     },
@@ -472,6 +638,13 @@ mod tests {
                         hidden: false,
                         metavar: None,
                         choices: None,
+                        case_sensitive: true,
+                        flag_value_json: None,
+                        min: None,
+                        max: None,
+                        min_open: false,
+                        max_open: false,
+                        clamp: false,
                         is_eager: false,
                         expose_value: true,
                     },
@@ -494,6 +667,13 @@ mod tests {
                         hidden: false,
                         metavar: None,
                         choices: None,
+                        case_sensitive: true,
+                        flag_value_json: None,
+                        min: None,
+                        max: None,
+                        min_open: false,
+                        max_open: false,
+                        clamp: false,
                         is_eager: false,
                         expose_value: true,
                     },
@@ -605,5 +785,162 @@ mod tests {
         let help = cmd.render_help().to_string();
         assert!(help.contains("Demo CLI"));
         assert!(help.contains("build"));
+    }
+
+    /// `build` with `params` instead of the sample ones.
+    fn manifest_with(params: Vec<ParamSpec>) -> Manifest {
+        let mut manifest = sample_manifest();
+        manifest
+            .command
+            .subcommands
+            .get_mut("build")
+            .unwrap()
+            .params = params;
+        manifest
+    }
+
+    fn parse(manifest: &Manifest, args: &[&str]) -> Result<Map<String, Value>, clap::Error> {
+        let argv = ["demo", "build"].iter().chain(args);
+        let matches = build_command(manifest).try_get_matches_from(argv)?;
+        let (leaf, leaf_matches) = resolve_matched(&manifest.command, &matches);
+        Ok(extract_kwargs(leaf, leaf_matches))
+    }
+
+    /// A value option like the sample's `--jobs` (int, default 4).
+    fn value_option(name: &str) -> ParamSpec {
+        ParamSpec {
+            name: name.to_string(),
+            opts: vec![format!("--{name}")],
+            default: None,
+            ..sample_manifest().command.subcommands["build"].params[2].clone()
+        }
+    }
+
+    /// A flag like the sample's `--strict`, without its `--no-strict` switch.
+    fn flag(name: &str, stored: Value, default: Option<Value>) -> ParamSpec {
+        ParamSpec {
+            name: name.to_string(),
+            opts: vec![format!("--{name}")],
+            secondary_opts: vec![],
+            default,
+            flag_value: stored.as_bool().unwrap_or(true),
+            flag_value_json: Some(stored),
+            ..sample_manifest().command.subcommands["build"].params[1].clone()
+        }
+    }
+
+    #[test]
+    fn ranges_are_checked_and_clamped_like_click() {
+        // Click: IntRange(0, 10, max_open=True), IntRange(1, 8, max_open=True, clamp=True),
+        // FloatRange(0, 1, min_open=True)
+        let manifest = manifest_with(vec![
+            ParamSpec {
+                min: Some(0.into()),
+                max: Some(10.into()),
+                max_open: true,
+                ..value_option("n")
+            },
+            ParamSpec {
+                min: Some(1.into()),
+                max: Some(8.into()),
+                max_open: true,
+                clamp: true,
+                ..value_option("jobs")
+            },
+            ParamSpec {
+                value_type: Some("float".to_string()),
+                min: Some(0.into()),
+                max: Some(1.into()),
+                min_open: true,
+                ..value_option("ratio")
+            },
+        ]);
+        let kwargs = parse(&manifest, &["--n", "9", "--jobs", "0", "--ratio", "1"]).unwrap();
+        assert_eq!(kwargs["n"], json!(9));
+        assert_eq!(kwargs["jobs"], json!(1));
+        assert_eq!(kwargs["ratio"], json!(1.0));
+        // clamped to the largest integer below the open bound
+        assert_eq!(
+            parse(&manifest, &["--jobs", "50"]).unwrap()["jobs"],
+            json!(7)
+        );
+
+        let err = parse(&manifest, &["--n", "10"]).unwrap_err().to_string();
+        assert!(err.contains("10 is not in the range 0<=x<10."), "{err}");
+        let err = parse(&manifest, &["--ratio", "0"]).unwrap_err().to_string();
+        assert!(err.contains("0.0 is not in the range 0<x<=1."), "{err}");
+        assert!(parse(&manifest, &["--n", "abc"]).is_err());
+    }
+
+    #[test]
+    fn case_insensitive_choices_pass_the_declared_spelling() {
+        let choices = Some(vec!["json".to_string(), "Yaml".to_string()]);
+        let manifest = manifest_with(vec![
+            ParamSpec {
+                value_type: Some("choice".to_string()),
+                choices: choices.clone(),
+                case_sensitive: false,
+                ..value_option("fmt")
+            },
+            ParamSpec {
+                value_type: Some("choice".to_string()),
+                choices,
+                ..value_option("strict_fmt")
+            },
+        ]);
+        let kwargs = parse(&manifest, &["--fmt", "JSON", "--strict_fmt", "Yaml"]).unwrap();
+        assert_eq!(kwargs["fmt"], json!("json"));
+        assert_eq!(kwargs["strict_fmt"], json!("Yaml"));
+        assert_eq!(
+            parse(&manifest, &["--fmt", "yaml"]).unwrap()["fmt"],
+            json!("Yaml")
+        );
+        assert!(parse(&manifest, &["--strict_fmt", "yaml"]).is_err());
+    }
+
+    #[test]
+    fn flags_pass_their_flag_value() {
+        // Click: `--shout` flag_value="!!" default="", `--level` flag_value=3 (no default),
+        // `--no-color` flag_value=False default=True; older manifests have no flag_value_json
+        let manifest = manifest_with(vec![
+            flag("shout", json!("!!"), Some(json!(""))),
+            flag("level", json!(3), None),
+            flag("color", json!(false), Some(json!(true))),
+            ParamSpec {
+                flag_value_json: None,
+                ..flag("old", json!(true), None)
+            },
+        ]);
+        let given = parse(&manifest, &["--shout", "--level", "--color", "--old"]).unwrap();
+        assert_eq!(given["shout"], json!("!!"));
+        assert_eq!(given["level"], json!(3));
+        assert_eq!(given["color"], json!(false));
+        assert_eq!(given["old"], json!(true));
+        let unset = parse(&manifest, &[]).unwrap();
+        assert_eq!(unset["shout"], json!(""));
+        assert_eq!(unset["level"], Value::Null);
+        assert_eq!(unset["color"], json!(true));
+        assert_eq!(unset["old"], json!(false));
+    }
+
+    #[test]
+    fn options_sharing_a_parameter_build_and_parse() {
+        // Click feature switch: `--upper` / `--lower` both set `transform`
+        let manifest = manifest_with(vec![
+            flag("transform", json!("upper"), None),
+            ParamSpec {
+                opts: vec!["--lower".to_string()],
+                ..flag("transform", json!("lower"), Some(json!("lower")))
+            },
+        ]);
+        let build = &manifest.command.subcommands["build"];
+        assert!(has_shared_params(build));
+        assert!(!has_shared_params(
+            &sample_manifest().command.subcommands["build"]
+        ));
+        let mut cmd = build_command(&manifest);
+        cmd.build(); // clap's debug assertions reject duplicate argument ids
+        assert!(parse(&manifest, &["--lower"]).is_ok());
+        assert!(parse(&manifest, &["--transform"]).is_ok());
     }
 }

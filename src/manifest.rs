@@ -152,6 +152,28 @@ pub struct ParamSpec {
     pub metavar: Option<String>,
     #[serde(default)]
     pub choices: Option<Vec<String>>,
+    /// Whether `choices` match case-sensitively (Click's `Choice(case_sensitive=False)`).
+    #[serde(default = "default_true")]
+    pub case_sensitive: bool,
+    /// The value a flag stores when given, any JSON value (`flag_value` is its bool form).
+    #[serde(default)]
+    pub flag_value_json: Option<Value>,
+    /// Lower bound of a numeric value (Click `IntRange` / `FloatRange`, Typer `min`), as declared
+    /// (`0` or `0.0`: Click's error message shows it).
+    #[serde(default)]
+    pub min: Option<serde_json::Number>,
+    /// Upper bound of a numeric value.
+    #[serde(default)]
+    pub max: Option<serde_json::Number>,
+    /// Whether `min` itself is excluded.
+    #[serde(default)]
+    pub min_open: bool,
+    /// Whether `max` itself is excluded.
+    #[serde(default)]
+    pub max_open: bool,
+    /// Whether out-of-range values are clamped to the bounds instead of rejected.
+    #[serde(default)]
+    pub clamp: bool,
     #[serde(default)]
     pub is_eager: bool,
     #[serde(default = "default_true")]
