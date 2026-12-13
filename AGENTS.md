@@ -8,6 +8,10 @@ flag validation, native shell completions, and hybrid direct/pass-through Python
 
 Manifests (schema v1) are exported by `clinspector.synthesis.synth_clap`.
 
+The docs site (`docs/`, `zensical.toml`, published by `docs.yml` to <https://phil65.github.io/clapshim/>)
+includes sections of the README (`<!-- --8<-- [start:name] -->` markers): edit the text there.
+Preview with `uvx zensical serve`. Links between README sections use the site's URL.
+
 ## Layout
 
 - `src/manifest.rs` — Schema v1 serde models (`Manifest`, `CommandSpec`, `ParamSpec`, `DispatchSpec`) and `mtime` staleness check.

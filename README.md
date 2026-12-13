@@ -4,7 +4,11 @@ Instant native Rust [`clap`](https://docs.rs/clap) frontend, argument validator,
 shim for **any Python CLI** (Typer, Click, Cleo, Cappa, Cyclopts, argparse), powered by
 [`clinspector`](https://github.com/phil65/clinspector).
 
+Documentation: <https://phil65.github.io/clapshim/> · Rust API: <https://docs.rs/clapshim>
+
 ## Why?
+
+<!-- --8<-- [start:why] -->
 
 Python CLIs often take **300–800 ms** just to print `--help`, reject a typo'd flag, or answer a
 `<Tab>` shell completion — because the entrypoint eagerly imports the whole app before parsing args.
@@ -24,7 +28,11 @@ installs a BusyBox-style multicall symlink to a single prebuilt native Rust bina
 - **Optional standalone Rust codegen**: `clapshim compile` emits a single-binary Cargo crate with
   the manifest embedded via `include_str!`.
 
+<!-- --8<-- [end:why] -->
+
 ## Usage
+
+<!-- --8<-- [start:usage] -->
 
 ```bash
 # Wrap any installed Python CLI in your current venv / PATH (falls back to --help parsing if opaque)
@@ -54,12 +62,18 @@ clapshim unwrap mknodes
 clapshim compile mknodes --out ./mknodes-shim --build
 ```
 
+<!-- --8<-- [end:usage] -->
+
 ### Environment Variables
+
+<!-- --8<-- [start:environment] -->
 
 - `CLAPSHIM_AUTO_REFRESH=1`: asynchronously refresh stale manifests in the background after falling back to Python.
 - `CLAPSHIM_PASSTHROUGH=1`: force pass-through to the original Python entrypoint.
 - `CLAPSHIM_NO_STALE_CHECK=1`: skip watched-file `mtime` checks.
 - `CLAPSHIM_DEBUG=1`: log fallback reasons to stderr.
+
+<!-- --8<-- [end:environment] -->
 
 ## Development
 

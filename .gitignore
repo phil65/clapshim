@@ -7,3 +7,7 @@
 
 # uv lockfile: not tracked (as in the copier-phil65 template)
 uv.lock
+
+# Docs build (zensical)
+/site/
+/.cache/
