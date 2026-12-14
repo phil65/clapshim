@@ -510,6 +510,22 @@ pub struct DoctorEntry {
     pub issues: Vec<String>,
 }
 
+/// Quote a path for a suggested shell command, if it needs it.
+fn shell_quote(path: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "/\\:._-+@".contains(c);
+    if !path.is_empty()
+        && path
+            .chars()
+            .all(|c| plain(c) && (cfg!(windows) || c != '\\'))
+    {
+        path.to_string()
+    } else if cfg!(windows) {
+        format!("\"{path}\"")
+    } else {
+        format!("'{}'", path.replace('\'', r"'\''"))
+    }
+}
+
 /// Check health of every wrapped command in `bin_dir` (symlink, backup, Python interpreter, freshness).
 pub fn doctor(bin_dir: &Path) -> Result<Vec<DoctorEntry>> {
     let items = list_wrapped(bin_dir)?;
@@ -529,10 +545,11 @@ pub fn doctor(bin_dir: &Path) -> Result<Vec<DoctorEntry>> {
             issues.push(format!("Python interpreter missing: {}", manifest.python));
         }
         if manifest.is_stale() {
-            issues.push(
-                "manifest is stale (watched Python file changed); run `clapshim refresh`"
-                    .to_string(),
-            );
+            issues.push(format!(
+                "manifest is stale (watched Python file changed); run `clapshim refresh {} --bin-dir {}`",
+                manifest.name,
+                shell_quote(&bin_dir.to_string_lossy()),
+            ));
         }
         reports.push(DoctorEntry {
             name: manifest.name,

@@ -87,3 +87,52 @@ fn refresh_keeps_the_wrap_options() {
     clapshim(&["refresh", "tool", "--bin-dir", bin_str]);
     assert!(exporter_args(tmp.path()).contains("--from-help"));
 }
+
+#[test]
+fn doctor_suggests_a_refresh_that_works() {
+    // Failed before the fix: it suggested `clapshim refresh`, which needs a command or `--all`.
+    let tmp = TempDir::new().unwrap();
+    let bin = tmp.path().join("my bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fake_python = tmp.path().join("fakepy");
+    write_fake_python(&fake_python);
+    let script = bin.join("tool");
+    std::fs::write(&script, format!("#!{}\n", fake_python.display())).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bin_str = bin.to_str().unwrap();
+    clapshim(&["wrap", "tool", "--bin-dir", bin_str]);
+
+    // A watched file with another modification time makes the manifest stale.
+    let watched = tmp.path().join("cli.py");
+    std::fs::write(&watched, "").unwrap();
+    let path = tmp.path().join("share").join("clapshim").join("tool.json");
+    let mut json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    json["watched_files"] = serde_json::json!([{ "path": watched, "mtime_ns": 1 }]);
+    std::fs::write(&path, json.to_string()).unwrap();
+
+    let doctor = || {
+        Command::new(clapshim_bin())
+            .args(["doctor", "--bin-dir", bin_str])
+            .output()
+            .unwrap()
+    };
+    let out = String::from_utf8(doctor().stdout).unwrap();
+    let suggestion = out
+        .split('`')
+        .find(|part| part.starts_with("clapshim refresh"))
+        .unwrap_or_else(|| panic!("no suggestion in {out}"));
+    let run = Command::new("sh")
+        .args(["-c", suggestion])
+        .env(
+            "PATH",
+            format!(
+                "{}:/usr/bin:/bin",
+                clapshim_bin().parent().unwrap().display()
+            ),
+        )
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{suggestion}: {run:?}");
+    assert!(doctor().status.success());
+}
