@@ -17,9 +17,9 @@ fn wrap(root: &Path, name: &str) -> PathBuf {
     let python = venv.join("bin/python");
     let script = r#"#!/bin/sh
 venv="$(dirname "$(dirname "$0")")"
-echo "$@" >> "$venv/log"
-[ "$1" = "-m" ] && exit 1
+[ "$1" = "-m" ] && { echo "$@" >> "$venv/log"; exit 1; }
 shift 5
+echo "call $*" >> "$venv/log"
 echo "$(basename "$venv"): $*"
 "#;
     let plain = venv.join("python.txt");
@@ -91,4 +91,47 @@ fn links_to_a_wrapped_command_work() {
     symlink("b", links.join("a")).unwrap();
     symlink("a", links.join("b")).unwrap();
     assert!(Command::new(links.join("a")).output().is_err());
+}
+
+/// Makes the manifest stale and calls the command with `CLAPSHIM_AUTO_REFRESH=1`. Returns the sorted
+/// arguments of all calls of Python, once the exporter has run.
+fn stale_call(shim: &Path, venv: &Path) -> Vec<String> {
+    let path = venv.join("share/clapshim/demo.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    manifest["watched_files"] = json!([{"path": "/missing", "mtime_ns": 1}]);
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    let mut command = Command::new(shim);
+    command
+        .arg("x")
+        .env("PATH", "/usr/bin:/bin")
+        .env("CLAPSHIM_AUTO_REFRESH", "1");
+    assert_eq!(command.output().unwrap().stdout, b"venv: x\n");
+    loop {
+        let log = std::fs::read_to_string(venv.join("log")).unwrap_or_default();
+        let mut calls: Vec<String> = log.lines().map(str::to_string).collect();
+        if calls.len() > 5 || calls.len() > 1 && calls.iter().any(|c| c.starts_with("-m ")) {
+            calls.sort();
+            return calls;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_background_refresh_runs_the_exporter_once() {
+    for is_copy in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let shim = wrap(dir.path(), "venv");
+        std::fs::write(dir.path().join("venv/bin/.demo.clapshim-orig"), "").unwrap();
+        if is_copy {
+            // Failed before the fix: a copy, as on Windows, called itself again and again
+            std::fs::remove_file(&shim).unwrap();
+            copy_executable(Path::new(env!("CARGO_BIN_EXE_clapshim")), &shim);
+        }
+        let calls = stale_call(&shim, &dir.path().join("venv"));
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls[0].starts_with("-m clinspector"), "{calls:?}");
+        assert_eq!(calls[1], "call x");
+    }
 }
