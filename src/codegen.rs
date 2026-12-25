@@ -73,6 +73,9 @@ fn main() -> ExitCode {
 /// goes into the build metadata: `1.0` is `1.0.0`, `2024.01.5.post1` is `2024.1.5+post1`.
 fn cargo_version(version: &str) -> String {
     let version = version.trim();
+    if is_cargo_version(version) {
+        return version.to_string(); // also `1.0.0-alpha.1`, a pre-release
+    }
     // the epoch in `1!2.0`
     let (_, version) = version.split_once('!').unwrap_or(("", version));
     let mut rest = version.strip_prefix('v').unwrap_or(version);
@@ -97,6 +100,32 @@ fn cargo_version(version: &str) -> String {
         true => format!("{major}.{minor}.{patch}"),
         false => format!("{major}.{minor}.{patch}+{}", build.join(".")),
     }
+}
+
+/// Whether it's a semantic version, such as `1.0.0-alpha.1+b5`.
+fn is_cargo_version(version: &str) -> bool {
+    let is_number = |part: &str| {
+        let is_plain = part == "0" || !part.starts_with('0');
+        is_plain && part.bytes().all(|b| b.is_ascii_digit()) && part.parse::<u64>().is_ok()
+    };
+    let is_word = |part: &str| {
+        !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    let is_build = |part: &str| part.split('.').all(is_word);
+    let is_pre = |part: &str| {
+        let is_digits = |word: &str| word.bytes().all(|b| b.is_ascii_digit());
+        let mut words = part.split('.');
+        words.all(|word| {
+            is_word(word) && (!is_digits(word) || word == "0" || !word.starts_with('0'))
+        })
+    };
+    let (rest, build) = version.split_once('+').unzip();
+    let (numbers, pre) = rest.unwrap_or(version).split_once('-').unzip();
+    let numbers = numbers.or(rest).unwrap_or(version);
+    numbers.split('.').count() == 3
+        && numbers.split('.').all(is_number)
+        && pre.is_none_or(is_pre)
+        && build.is_none_or(is_build)
 }
 
 fn sanitize_crate_name(name: &str) -> String {
@@ -124,6 +153,9 @@ mod tests {
         for (python, cargo) in [
             ("1.2.3", "1.2.3"),
             ("0.10.0", "0.10.0"),
+            ("1.0.0-alpha.1", "1.0.0-alpha.1"),
+            ("1.0.0-rc.1+b5.01", "1.0.0-rc.1+b5.01"),
+            ("1.0.0-2-g12ab", "1.0.0-2-g12ab"),
             // Failed before the fix: Cargo rejects all of these
             ("1.0", "1.0.0"),
             ("7", "7.0.0"),
@@ -138,6 +170,10 @@ mod tests {
                 "99999999999999999999999.1",
                 "0.0.0+99999999999999999999999.1",
             ),
+            ("1.0.0-01", "1.0.0+-01"),
+            ("1.0.0-", "1.0.0+-"),
+            ("1.0.0-a..b", "1.0.0+-a.b"),
+            ("1.0.0+a_b", "1.0.0+a.b"),
             ("unknown", "0.0.0+unknown"),
             ("", "0.0.0"),
         ] {
