@@ -40,6 +40,12 @@ class Typer:
     rich_markup_mode = "rich"
 "#;
 
+const TYPER_MODELS: &str = r#"
+class OptionInfo:
+    def __init__(self, default):
+        self.default = default
+"#;
+
 const TYPER_RICH: &str = r#"
 import sys
 
@@ -65,6 +71,7 @@ const DEMO: &str = r#"
 import sys
 
 import typer.main
+import typer.models
 import typer.exceptions
 import typer._click.exceptions
 
@@ -101,6 +108,14 @@ ARGV = list(sys.argv)
 
 def import_argv():
     print(ARGV)
+
+
+def edit(draft=None, on=None, tags=None, more=typer.models.OptionInfo(None), files=()):
+    print([draft, on, tags, more, list(files)])
+
+
+def plain(draft, on, tags, more, files):
+    print([draft, on, tags, more, files])
 "#;
 
 const CYCLO_DEMO: &str = r#"
@@ -130,6 +145,7 @@ impl Project {
             ("typer/_click/__init__.py", ""),
             ("typer/_click/exceptions.py", TYPER_CLICK_EXCEPTIONS),
             ("typer/main.py", TYPER_MAIN),
+            ("typer/models.py", TYPER_MODELS),
             ("typer/core.py", "HAS_RICH = True\n"),
             ("typer/rich_utils.py", TYPER_RICH),
             ("cyclopts.py", CYCLOPTS),
@@ -239,6 +255,34 @@ fn argv_is_the_one_of_the_program() {
         let expected = shim.with_extension("");
         assert_eq!(argv[0], json!(expected));
         assert_eq!(argv.as_array().unwrap()[1..], *args);
+    }
+}
+
+#[test]
+fn parameters_that_are_not_given_keep_the_default_of_the_function() {
+    // Failed before the fix: `None` became `False` for flags and `[]` for lists, so a program could
+    // not tell that the option wasn't given.
+    let project = Project::new();
+    let params = json!([
+        {"name": "draft", "opts": ["--draft"], "secondary_opts": ["--no-draft"], "is_flag": true},
+        {"name": "on", "opts": ["--on"], "is_flag": true, "flag_value": true},
+        {"name": "tags", "opts": ["--tag"], "multiple": true},
+        {"name": "more", "opts": ["--more"], "multiple": true},
+        {"name": "files", "param_type_name": "argument", "nargs": -1},
+    ]);
+    for (function, args, expected) in [
+        ("edit", &[][..], "[None, None, None, None, []]"),
+        (
+            "edit",
+            &["--no-draft", "--on", "--tag", "a", "--more", "b", "c"],
+            "[False, True, ['a'], ['b'], ['c']]",
+        ),
+        // without a default, as in Click
+        ("plain", &[], "[False, False, [], [], []]"),
+    ] {
+        let shim = project.wrap("demo_mod", "app", function, params.clone());
+        let out = project.run(&shim, args);
+        assert_eq!(text(&out.stdout), expected, "{}", text(&out.stderr));
     }
 }
 

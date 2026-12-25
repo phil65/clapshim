@@ -32,7 +32,7 @@ const DIRECT_DISPATCH_SNIPPET: &str = r#"
 import sys
 if not getattr(sys.flags, "safe_path", False) and sys.path and sys.path[0] == "":
     del sys.path[0]
-import errno, importlib, importlib.util, json, pathlib
+import errno, importlib, importlib.util, inspect, json, pathlib
 mod_name, qualname, raw_kwargs, raw_coercions, app_module, app_attr = sys.argv[1:7]
 sys.argv = sys.argv[7:]
 kwargs = json.loads(raw_kwargs)
@@ -62,6 +62,15 @@ def _load_app():
         return _load(app_module, app_attr)
     except Exception:
         return None
+
+def _function_default(func, name, fallback):
+    try:
+        default = inspect.signature(func).parameters[name].default
+    except (KeyError, TypeError, ValueError):
+        return fallback
+    if type(default).__module__ == "typer.models":  # `tags = typer.Option(None)`
+        default = default.default
+    return fallback if default in (inspect.Parameter.empty, ...) else default
 
 def _is_from(obj, *frameworks):
     return any(cls.__module__.partition(".")[0] in frameworks for cls in type(obj).__mro__)
@@ -124,10 +133,13 @@ def _exit_code(exc):
     return 1
 
 for k, tag in coercions.items():
-    if k in kwargs:
+    if k in kwargs and tag != "default":
         kwargs[k] = _coerce(kwargs[k], tag)
 
 func = _load(mod_name, qualname)
+for k, tag in coercions.items():
+    if tag == "default":
+        kwargs[k] = _function_default(func, k, kwargs[k])
 _run_cyclopts_app()
 try:
     func(**kwargs)
@@ -186,7 +198,8 @@ fn program_path(manifest: &Manifest) -> OsString {
 }
 
 /// Execute a direct-dispatch-eligible leaf function directly, skipping CLI framework parsing.
-/// The program sees `raw_args` in `sys.argv`.
+/// The program sees `raw_args` in `sys.argv`. For the coercion `default`, a parameter gets the
+/// default of the function, or its value in `kwargs` if there is none.
 pub fn exec_direct<S: AsRef<OsStr>>(
     manifest: &Manifest,
     raw_args: &[S],
