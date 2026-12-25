@@ -397,6 +397,13 @@ fn wrap_and_check(
         &new_manifest.0,
     )?;
     check(&manifest)?;
+    // The help of a script has the name it was started with
+    if let Some(backup) = source_script.file_name().and_then(|name| name.to_str())
+        && state == State::Wrapped
+    {
+        let command = serde_json::to_string(&manifest.command)?;
+        manifest.command = serde_json::from_str(&command.replace(backup, opts.cmd_name))?;
+    }
     // Record backup script path so `--from-help` / opaque scripts can still exec via passthrough.
     manifest.original_script = Some(backup_path.to_string_lossy().into_owned());
     manifest.python_options = Python::of(source_script)

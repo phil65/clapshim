@@ -54,9 +54,20 @@ impl Setup {
     }
 
     fn clapshim(&self, command: &str, envs: &[(&str, &str)]) {
+        self.clapshim_with(command, &[], envs);
+    }
+
+    /// Wraps a script whose first line has another Python than the one of these tests.
+    fn wrap_with_python(&self, envs: &[(&str, &str)]) {
+        let python = self.python();
+        self.clapshim_with("wrap", &["--python", python.to_str().unwrap()], envs);
+    }
+
+    fn clapshim_with(&self, command: &str, args: &[&str], envs: &[(&str, &str)]) {
         let out = Command::new(env!("CARGO_BIN_EXE_clapshim"))
             .args([command, "tool", "--bin-dir"])
             .arg(self.bin())
+            .args(args)
             .envs(envs.iter().copied())
             .output()
             .unwrap();
@@ -87,4 +98,52 @@ fn options_of_python_in_the_first_line_are_kept() {
         let out = setup.call(&["a"]);
         assert_eq!(text(&out.stdout), "1 ['a']", "{out:?}");
     }
+}
+
+#[test]
+fn a_script_without_entry_point_keeps_its_name() {
+    // Failed before the fix: `sys.argv[0]` was `.tool.clapshim-orig`, also in usage texts, and the
+    // completion scripts of Click ran the program.
+    let setup = Setup::new();
+    let tool = setup.bin().join("tool");
+    std::fs::write(setup.bin().join("helper.py"), "NAME = 'helper'\n").unwrap();
+    let script = "\
+import os, sys
+if '--help' in sys.argv:
+    sys.exit(print('usage:', os.path.basename(sys.argv[0])))
+from helper import NAME
+print(sys.argv, NAME, sys.flags.no_user_site, __name__, os.path.basename(__file__))
+sys.exit(3)
+";
+    for (first_line, no_user_site) in [
+        ("#!/usr/bin/env python3", 0),
+        ("#!/usr/bin/env -S python3 -s", 1),
+    ] {
+        write_program(&tool, &format!("{first_line}\n{script}"));
+        let from_help = [("FROM_HELP", "1")];
+        setup.wrap_with_python(&from_help);
+        for command in ["wrap", "refresh"] {
+            if command == "refresh" {
+                setup.clapshim(command, &from_help);
+            }
+            let out = setup.call(&["x"]);
+            let expected = format!(
+                "['{}', 'x'] helper {no_user_site} __main__ .tool.clapshim-orig",
+                tool.display()
+            );
+            assert_eq!(text(&out.stdout), expected, "{out:?}");
+            assert_eq!(out.status.code(), Some(3));
+            let help = text(&setup.call(&["--help"]).stdout);
+            assert!(help.starts_with("usage: tool\n"), "{command}: {help}");
+        }
+    }
+}
+
+#[test]
+fn other_programs_are_started_as_before() {
+    let setup = Setup::new();
+    let script = "#!/bin/sh\necho \"$(basename \"$0\") $1\"\n";
+    write_program(&setup.bin().join("tool"), script);
+    setup.wrap_with_python(&[]);
+    assert_eq!(text(&setup.call(&["x"]).stdout), ".tool.clapshim-orig x");
 }
