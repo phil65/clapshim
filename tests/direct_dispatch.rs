@@ -114,6 +114,14 @@ def edit(draft=None, on=None, tags=None, more=typer.models.OptionInfo(None), fil
     print([draft, on, tags, more, list(files)])
 
 
+def count(files):
+    print("direct", len(files))
+
+
+def main():
+    print("main", len(sys.argv) - 1)
+
+
 def plain(draft, on, tags, more, files):
     print([draft, on, tags, more, files])
 "#;
@@ -282,6 +290,23 @@ fn parameters_that_are_not_given_keep_the_default_of_the_function() {
     ] {
         let shim = project.wrap("demo_mod", "app", function, params.clone());
         let out = project.run(&shim, args);
+        assert_eq!(text(&out.stdout), expected, "{}", text(&out.stderr));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn many_arguments_are_no_error() {
+    // Failed before the fix: all arguments were one JSON argument, "Argument list too long"
+    let project = Project::new();
+    let params = json!([{"name": "files", "param_type_name": "argument", "nargs": -1}]);
+    let shim = project.wrap("demo_mod", "main", "count", params);
+    for (count, expected) in [(100, "direct 100"), (6000, "main 6000")] {
+        let files: Vec<String> = (0..count)
+            .map(|i| format!("d/file-with-a-name-{i:06}"))
+            .collect();
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        let out = project.run(&shim, &files);
         assert_eq!(text(&out.stdout), expected, "{}", text(&out.stderr));
     }
 }

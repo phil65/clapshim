@@ -176,6 +176,10 @@ pub fn exec_passthrough<S: AsRef<OsStr>>(manifest: &Manifest, raw_args: &[S]) ->
     run_or_exec(cmd)
 }
 
+/// The longest JSON for direct dispatch. Linux allows 128 KiB for a single argument, however long
+/// the command line may be; Windows allows 32767 characters for all of them.
+const MAX_KWARGS_LEN: usize = if cfg!(windows) { 8 * 1024 } else { 100_000 };
+
 /// `sys.argv[0]` of the original console script: the path it was started with, which the shell
 /// has looked up on the `PATH`.
 fn program_path(manifest: &Manifest) -> OsString {
@@ -199,7 +203,8 @@ fn program_path(manifest: &Manifest) -> OsString {
 
 /// Execute a direct-dispatch-eligible leaf function directly, skipping CLI framework parsing.
 /// The program sees `raw_args` in `sys.argv`. For the coercion `default`, a parameter gets the
-/// default of the function, or its value in `kwargs` if there is none.
+/// default of the function, or its value in `kwargs` if there is none. Falls back to
+/// [`exec_passthrough`] if `kwargs` are too long for a command line.
 pub fn exec_direct<S: AsRef<OsStr>>(
     manifest: &Manifest,
     raw_args: &[S],
@@ -210,6 +215,9 @@ pub fn exec_direct<S: AsRef<OsStr>>(
 ) -> Result<ExitCode> {
     let kwargs_json = serde_json::to_string(kwargs)?;
     let coercions_json = serde_json::to_string(coercions)?;
+    if kwargs_json.len() > MAX_KWARGS_LEN {
+        return exec_passthrough(manifest, raw_args);
+    }
     let mut cmd = ProcessCommand::new(&manifest.python);
     cmd.arg("-c")
         .arg(DIRECT_DISPATCH_SNIPPET)
