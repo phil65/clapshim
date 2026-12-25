@@ -103,6 +103,9 @@ impl<'a> Scan<'a> {
         if name != "--help" && is_abbreviation(self.command, name) {
             return for_python(format!("'{name}' is the beginning of an option"));
         }
+        if name != "--help" && self.command.ignore_unknown_options {
+            return for_python(format!("the program gets unknown options like '{name}'"));
+        }
         FOR_CLAP
     }
 
@@ -114,6 +117,9 @@ impl<'a> Scan<'a> {
             let Some(param) = find_option(self.command, &format!("-{ch}")) else {
                 if is_negative_number(token) {
                     return for_python(format!("'{token}' can be a number"));
+                }
+                if self.command.ignore_unknown_options {
+                    return for_python(format!("the program gets unknown options like '{token}'"));
                 }
                 return FOR_CLAP; // `-h`, or unknown
             };
@@ -178,6 +184,17 @@ impl<'a> Scan<'a> {
     fn word(&mut self, word: &str) -> Step {
         self.words += 1;
         let params: Vec<&ParamSpec> = positionals(self.command).collect();
+        let room: usize = params
+            .iter()
+            .fold(0, |sum, p| sum.saturating_add(value_range(p).1));
+        let takes_more = |p: &ParamSpec| p.allow_positional;
+        if self.words > room
+            && (self.command.allow_extra_args || self.command.params.iter().any(takes_more))
+        {
+            return for_python(format!(
+                "the program can take more arguments, like '{word}'"
+            ));
+        }
         if params.is_empty() {
             return FOR_CLAP; // an unknown command or an argument too many
         }

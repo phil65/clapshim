@@ -663,6 +663,7 @@ mod tests {
                         clamp: false,
                         is_eager: false,
                         expose_value: true,
+                        allow_positional: false,
                     },
                     ParamSpec {
                         name: "strict".to_string(),
@@ -692,6 +693,7 @@ mod tests {
                         clamp: false,
                         is_eager: false,
                         expose_value: true,
+                        allow_positional: false,
                     },
                     ParamSpec {
                         name: "jobs".to_string(),
@@ -721,6 +723,7 @@ mod tests {
                         clamp: false,
                         is_eager: false,
                         expose_value: true,
+                        allow_positional: false,
                     },
                     ParamSpec {
                         name: "verbose".to_string(),
@@ -750,9 +753,12 @@ mod tests {
                         clamp: false,
                         is_eager: false,
                         expose_value: true,
+                        allow_positional: false,
                     },
                 ],
                 subcommands: BTreeMap::new(),
+                ignore_unknown_options: false,
+                allow_extra_args: false,
             },
         );
         Manifest {
@@ -778,6 +784,8 @@ mod tests {
                 dispatch: DispatchSpec::Passthrough { reason: None },
                 params: vec![],
                 subcommands,
+                ignore_unknown_options: false,
+                allow_extra_args: false,
             },
         }
     }

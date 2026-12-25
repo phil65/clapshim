@@ -543,3 +543,30 @@ fn cleo_applications_have_namespaces_list_and_global_options() {
     );
     assert!(demo.completions("bash").contains("--no-interaction"));
 }
+
+#[test]
+fn undeclared_arguments_are_forwarded_where_the_program_takes_them() {
+    // Failed before the fix: the settings were ignored, and clap rejected these arguments.
+    let word = json!({"name": "word", "param_type_name": "argument"});
+    let mut run = direct(json!([word]));
+    run["ignore_unknown_options"] = json!(true);
+    let demo = Program::new(run.clone());
+    demo.assert_passed(&[&["--unknown"], &["-xy"], &["-h"]]);
+    demo.assert_rejected(&[&["a", "b"]]);
+    assert_eq!(demo.call(&["a"]), r#"direct {"word": "a"}"#);
+    assert_eq!(demo.call(&["--help"]), "help");
+
+    run["ignore_unknown_options"] = json!(false);
+    run["allow_extra_args"] = json!(true);
+    let demo = Program::new(run);
+    demo.assert_passed(&[&["a", "b"]]);
+    demo.assert_rejected(&[&["a", "--unknown"]]);
+
+    // Cyclopts: `def hello(name)` takes `hello Bob` and `hello --name Bob`
+    let demo = Program::new(direct(json!([
+        {"name": "name", "opts": ["--name"], "nargs": 1, "required": true, "allow_positional": true},
+    ])));
+    demo.assert_passed(&[&["Bob"]]);
+    demo.assert_rejected(&[&[]]);
+    assert_eq!(demo.call(&["--name", "Bob"]), r#"direct {"name": "Bob"}"#);
+}
