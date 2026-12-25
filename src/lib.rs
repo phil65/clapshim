@@ -34,25 +34,38 @@ fn detect_shell(explicit: Option<&str>) -> Shell {
     }
 }
 
+/// First argument of a background refresh. The executable may be a copy of clapshim with the name of
+/// the wrapped command (on Windows), so the name can't tell what to do.
+pub const REFRESH_MARKER: &str = "--clapshim-background";
+
+/// Set in a background refresh and all its child processes, which must not start another one.
+pub const REFRESHING_VAR: &str = "CLAPSHIM_REFRESHING";
+
 fn maybe_spawn_background_refresh(manifest: &Manifest, bin_dir: Option<&Path>) {
     let enabled = std::env::var("CLAPSHIM_AUTO_REFRESH")
         .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(false);
-    if !enabled {
+    if !enabled || std::env::var_os(REFRESHING_VAR).is_some() {
         return;
     }
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let mut cmd = ProcessCommand::new(exe);
-    cmd.args(["refresh", &manifest.name])
+    if let Some(mut cmd) = background_refresh(manifest, bin_dir) {
+        let _ = cmd.spawn();
+    }
+}
+
+/// The command for a background refresh, `None` for a manifest that isn't installed in a `bin_dir`:
+/// a program made with `clapshim compile` has it built in and would only call itself.
+fn background_refresh(manifest: &Manifest, bin_dir: Option<&Path>) -> Option<ProcessCommand> {
+    let bin_dir = bin_dir?;
+    let exe = std::env::current_exe().and_then(|exe| exe.canonicalize());
+    let mut cmd = ProcessCommand::new(exe.ok()?);
+    cmd.args([REFRESH_MARKER, "refresh", &manifest.name, "--bin-dir"])
+        .arg(bin_dir)
+        .env(REFRESHING_VAR, "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if let Some(dir) = bin_dir {
-        cmd.arg("--bin-dir").arg(dir);
-    }
-    let _ = cmd.spawn();
+    Some(cmd)
 }
 
 /// Parse `raw_args` with `clap` according to `manifest`, handle dynamic completions / `--help` /
@@ -192,5 +205,30 @@ pub fn dispatch_manifest_with_dir(
             eprintln!("clapshim: {err}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_installed_manifests_are_refreshed() {
+        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "name": "demo",
+            "python": "python3",
+            "entrypoint": {"module": "demo", "attr": "main"},
+            "command": {"name": "demo"},
+        }))
+        .unwrap();
+        // Failed before the fix: a compiled program started itself with `refresh demo`
+        assert!(background_refresh(&manifest, None).is_none());
+        let cmd = background_refresh(&manifest, Some(Path::new("bin"))).unwrap();
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            [REFRESH_MARKER, "refresh", "demo", "--bin-dir", "bin"]
+        );
     }
 }
