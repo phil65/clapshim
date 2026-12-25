@@ -63,7 +63,13 @@ pub fn detect_python_for_script(script_path: &Path) -> String {
             } else if parts.len() == 1 && Path::new(parts[0]).is_file() {
                 return parts[0].to_string();
             } else if parts.len() >= 2 && parts[0].ends_with("/env") {
-                return parts[1].to_string();
+                // `env -S NAME=value python3 -u`, or another program: `env -S uv run --script`
+                let is_option = |word: &&&str| word.starts_with('-') || word.contains('=');
+                if let Some(program) = parts[1..].iter().find(|word| !is_option(word))
+                    && is_python(program)
+                {
+                    return (*program).to_string();
+                }
             }
         }
     }
@@ -76,6 +82,12 @@ pub fn detect_python_for_script(script_path: &Path) -> String {
         }
     }
     "python3".to_string()
+}
+
+/// Whether a program is a Python interpreter, by its name: `python3.14`, `/opt/bin/pypy3`
+fn is_python(program: &str) -> bool {
+    let name = Path::new(program).file_name().and_then(|n| n.to_str());
+    name.is_some_and(|name| name.starts_with("python") || name.starts_with("pypy"))
 }
 
 fn find_sibling_clinspector_site_packages() -> Option<PathBuf> {
@@ -229,52 +241,55 @@ pub fn export_manifest_via_python(
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut output = run_synth_clap(
-        python,
-        cmd_name,
-        app_spec,
-        allow_direct,
-        from_help,
-        script_path,
-        out_path,
-        None,
-    )?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    // `Err` has the reason
+    let export = |extra_pythonpath: Option<&Path>| -> std::result::Result<(), String> {
+        let output = run_synth_clap(
+            python,
+            cmd_name,
+            app_spec,
+            allow_direct,
+            from_help,
+            script_path,
+            out_path,
+            extra_pythonpath,
+        )
+        .map_err(|err| format!("can't start the interpreter: {err}"))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).into_owned())
+        }
+    };
+    let mut result = export(None);
+    if let Err(stderr) = &result {
         let missing_clinspector = stderr.contains("No module named 'clinspector")
             || stderr.contains("No module named clinspector");
         if missing_clinspector
             && let Some(extra_sp) =
                 find_sibling_clinspector_site_packages().or_else(resolve_clinspector_via_uv)
         {
-            output = run_synth_clap(
-                python,
-                cmd_name,
-                app_spec,
-                allow_direct,
-                from_help,
-                script_path,
-                out_path,
-                Some(&extra_sp),
-            )?;
+            result = export(Some(&extra_sp));
         }
     }
-    if !output.status.success()
+    let exported_by_host = result.is_err()
         && app_spec.is_none()
-        && let Some(sp) = script_path
-        && let Some(fallback_out) = run_from_help_via_host_python(cmd_name, sp, out_path)
-        && fallback_out.status.success()
+        && script_path
+            .and_then(|script| run_from_help_via_host_python(cmd_name, script, out_path))
+            .is_some_and(|output| output.status.success());
+    if let Err(stderr) = result
+        && !exported_by_host
     {
-        output = fallback_out;
-    }
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(Error::Message(format!(
             "failed to export manifest for '{cmd_name}' using `{python}`:\n{stderr}\n\
              (hint: install `clinspector>=2.4.1` or make `uv` available on PATH)"
         )));
     }
-    Manifest::load(out_path)
+    let mut manifest = Manifest::load(out_path)?;
+    if exported_by_host {
+        // It has the exporter's own interpreter, which can't run the program and may be temporary
+        manifest.python = python.to_string();
+    }
+    Ok(manifest)
 }
 
 #[derive(Debug)]
@@ -288,38 +303,119 @@ pub struct WrapOptions<'a> {
     pub force: bool,
 }
 
+/// The path of a command and its folder. They are absolute, because the manifest records them.
+fn locate_command(cmd_name: &str, bin_dir: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
+    let path = match bin_dir {
+        Some(dir) => dir.join(cmd_name),
+        None => find_command_in_path(cmd_name)?,
+    };
+    let path = std::path::absolute(path)?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| Error::Message(format!("invalid command path: {}", path.display())))?
+        .to_path_buf();
+    Ok((path, dir))
+}
+
+/// What is at the path of a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// Another program, without a backup
+    NotWrapped,
+    /// clapshim or nothing (also an empty file), and the backup of the original script
+    Wrapped,
+    /// A script that an update of the package has put over clapshim, and an outdated backup
+    Updated,
+    /// clapshim, but no backup
+    NoOriginal,
+}
+
+fn state_of(target_path: &Path, backup_path: &Path) -> State {
+    let is_empty = |path: &Path| path.metadata().map_or(true, |file| file.len() == 0);
+    match (is_shim(target_path), has_original(backup_path)) {
+        (true, false) => State::NoOriginal,
+        (false, false) => State::NotWrapped,
+        (false, true) if !is_empty(target_path) => State::Updated,
+        (_, true) => State::Wrapped,
+    }
+}
+
+fn has_original(backup_path: &Path) -> bool {
+    backup_path.exists() && !is_shim(backup_path)
+}
+
+/// Whether it's clapshim: a link to it, or on Windows a copy.
+fn is_shim(path: &Path) -> bool {
+    let has_name = |link: PathBuf| link.ends_with("clapshim") || link.ends_with("clapshim.exe");
+    if std::fs::read_link(path).is_ok_and(has_name) {
+        return true; // also if clapshim is gone
+    }
+    // Another link, a file with a version in its name or a copy. A script can mention the suffix.
+    std::fs::read(path).is_ok_and(|content| {
+        let marker = ORIG_SUFFIX.as_bytes();
+        let is_binary = !content.starts_with(b"#!") && content.iter().take(64).any(|b| *b == 0);
+        is_binary && content.windows(marker.len()).any(|part| part == marker)
+    })
+}
+
+/// Only one clapshim at a time changes the files of a folder, until this is dropped. Where a folder
+/// can't be locked (Windows), it's none.
+fn lock(dir: &Path) -> Option<std::fs::File> {
+    let dir = std::fs::File::open(dir).ok()?;
+    dir.lock().ok()?;
+    Some(dir)
+}
+
 /// Wrap an installed Python CLI `<cmd_name>` with a native `clapshim` symlink.
 pub fn wrap_command(opts: WrapOptions<'_>) -> Result<(PathBuf, Manifest)> {
-    let target_path = if let Some(dir) = opts.bin_dir {
-        dir.join(opts.cmd_name)
-    } else {
-        find_command_in_path(opts.cmd_name)?
-    };
-    let bin_dir = target_path
-        .parent()
-        .ok_or_else(|| Error::Message(format!("invalid command path: {}", target_path.display())))?
-        .to_path_buf();
+    wrap_and_check(&opts, None, |_| Ok(()))
+}
+
+/// [`wrap_command`]; nothing changes if `check` rejects the new manifest. `known_python` has worked
+/// before, but isn't an option of the user.
+fn wrap_and_check(
+    opts: &WrapOptions<'_>,
+    known_python: Option<&str>,
+    check: impl FnOnce(&Manifest) -> Result<()>,
+) -> Result<(PathBuf, Manifest)> {
+    let (target_path, bin_dir) = locate_command(opts.cmd_name, opts.bin_dir)?;
 
     let backup_path = backup_path_for(&bin_dir, opts.cmd_name);
-    let already_wrapped = backup_path.exists();
-    if already_wrapped && !opts.force {
+    let state = state_of(&target_path, &backup_path);
+    if state == State::Wrapped && !opts.force {
         return Err(Error::Message(format!(
             "'{}' is already wrapped (use `--force` or `clapshim refresh {}`)",
             opts.cmd_name, opts.cmd_name
         )));
     }
+    if state == State::NoOriginal {
+        return Err(Error::Message(format!(
+            "'{}' is clapshim itself, and there is no original script at {} (install its package again)",
+            opts.cmd_name,
+            backup_path.display()
+        )));
+    }
 
-    let source_script = if already_wrapped {
+    let source_script = if state == State::Wrapped {
         &backup_path
     } else {
         &target_path
     };
+    if !source_script.exists() {
+        return Err(Error::Message(format!(
+            "command script not found at {}",
+            source_script.display()
+        )));
+    }
     let python = opts
         .python
+        .or(known_python)
         .map(ToString::to_string)
         .unwrap_or_else(|| detect_python_for_script(source_script));
 
     let manifest_path = manifest_path_for(&bin_dir, opts.cmd_name);
+    // Calls of the command read the manifest at any time, and a failed export must not destroy it
+    let new_manifest = TempFile::next_to(&manifest_path);
     let mut manifest = export_manifest_via_python(
         &python,
         opts.cmd_name,
@@ -327,37 +423,74 @@ pub fn wrap_command(opts: WrapOptions<'_>) -> Result<(PathBuf, Manifest)> {
         opts.allow_direct,
         opts.from_help,
         Some(source_script),
-        &manifest_path,
+        &new_manifest.0,
     )?;
+    check(&manifest)?;
     // Record backup script path so `--from-help` / opaque scripts can still exec via passthrough.
     manifest.original_script = Some(backup_path.to_string_lossy().into_owned());
     manifest.wrap_options = Some(WrapRecord {
         app: opts.app_spec.map(ToString::to_string),
         no_direct: !opts.allow_direct,
         from_help: opts.from_help,
+        python: opts.python.map(absolute_python).transpose()?,
     });
-    std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+    std::fs::write(&new_manifest.0, serde_json::to_string_pretty(&manifest)?)?;
 
-    if !already_wrapped {
-        if !target_path.exists() {
-            return Err(Error::Message(format!(
-                "command script not found at {}",
-                target_path.display()
-            )));
-        }
-        std::fs::rename(&target_path, &backup_path)?;
-    } else if target_path.exists() || target_path.symlink_metadata().is_ok() {
-        std::fs::remove_file(&target_path)?;
+    // The export takes time: another call or an update of the package may have been faster
+    let _lock = lock(&bin_dir);
+    let new_state = state_of(&target_path, &backup_path);
+    let is_unwrapped = state != State::NotWrapped && new_state == State::NotWrapped;
+    if is_unwrapped || new_state == State::NoOriginal {
+        return Err(Error::Message(format!(
+            "'{}' was changed by another call in the meantime",
+            opts.cmd_name
+        )));
     }
-
-    let current_exe = std::env::current_exe()?;
-    install_shim_link(&current_exe, &target_path)?;
-
+    // Everything that can fail comes first. The script is always at one of the two paths.
+    let original = match new_state {
+        State::NotWrapped | State::Updated => Some(second_name(&target_path, &backup_path)?),
+        State::Wrapped | State::NoOriginal => None,
+    };
+    let shim = new_shim(&std::env::current_exe()?, &target_path)?;
+    std::fs::rename(&new_manifest.0, &manifest_path)?;
+    if let Some(original) = original
+        && !is_shim(&original.0)
+    {
+        std::fs::rename(&original.0, &backup_path)?;
+    }
+    if let Some(shim) = shim {
+        std::fs::rename(&shim.0, &target_path)?;
+    }
     Ok((manifest_path, manifest))
 }
 
+/// The same script as `path` under a temporary name next to `backup_path`: a hard link, or a copy
+/// if the file system has none.
+fn second_name(path: &Path, backup_path: &Path) -> Result<TempFile> {
+    let second = TempFile::next_to(backup_path);
+    if std::fs::hard_link(path, &second.0).is_ok() {
+        return Ok(second);
+    }
+    #[cfg(unix)]
+    if let Ok(link) = std::fs::read_link(path) {
+        std::os::unix::fs::symlink(link, &second.0)?;
+        return Ok(second);
+    }
+    std::fs::copy(path, &second.0)?;
+    Ok(second)
+}
+
+/// `venv/bin/python` for a call from another folder; `python3.14` is looked up on the `PATH`.
+fn absolute_python(python: &str) -> Result<String> {
+    if Path::new(python).components().count() == 1 {
+        return Ok(python.to_string());
+    }
+    Ok(std::path::absolute(python)?.to_string_lossy().into_owned())
+}
+
 /// Re-export the manifest of a wrapped command with the options it was wrapped with; the
-/// `no_direct` / `from_help` flags given here are added to them.
+/// `no_direct` / `from_help` flags given here are added to them. A manifest made from the
+/// application isn't replaced with one made from the `--help` output, unless `from_help` is set.
 pub fn refresh_command(
     cmd_name: &str,
     bin_dir: Option<&Path>,
@@ -365,63 +498,105 @@ pub fn refresh_command(
     no_direct: bool,
     from_help: bool,
 ) -> Result<(PathBuf, Manifest)> {
-    let target_path = if let Some(dir) = bin_dir {
-        dir.join(cmd_name)
-    } else {
-        find_command_in_path(cmd_name)?
-    };
-    let dir = target_path.parent().ok_or_else(|| {
-        Error::Message(format!("invalid command path: {}", target_path.display()))
-    })?;
-    let recorded = Manifest::load(&manifest_path_for(dir, cmd_name))
-        .map(|m| m.recorded_wrap_options())
+    let (path, dir) = locate_command(cmd_name, bin_dir)?;
+    let old = Manifest::load(&manifest_path_for(&dir, cmd_name)).ok();
+    let recorded = old
+        .as_ref()
+        .map(Manifest::recorded_wrap_options)
         .unwrap_or_default();
-    wrap_command(WrapOptions {
+    let is_file = |python: &&str| Path::new(python).is_file();
+    let is_name = |python: &&str| Path::new(python).components().count() == 1;
+    let recorded_python = recorded
+        .python
+        .as_deref()
+        .filter(|p| is_name(p) || is_file(p));
+    // Without a record (`--python` wasn't one before): what the application was loaded with
+    let from_app = old.as_ref().filter(|old| !old.is_from_help());
+    let is_updated = state_of(&path, &backup_path_for(&dir, cmd_name)) == State::Updated;
+    let known_python = from_app
+        .filter(|_| !is_updated) // the new script names its own
+        .map(|old| old.python.as_str())
+        .filter(is_file);
+    let options = WrapOptions {
         cmd_name,
-        bin_dir: Some(dir),
-        python,
+        bin_dir: Some(&dir),
+        python: python.or(recorded_python),
         app_spec: recorded.app.as_deref(),
         allow_direct: !(no_direct || recorded.no_direct),
         from_help: from_help || recorded.from_help,
         force: true,
+    };
+    // Without the application, there's only the `--help` output, or even just a traceback
+    let has_app = from_app.is_some();
+    wrap_and_check(&options, known_python, |new| {
+        if has_app && new.is_from_help() && !options.from_help {
+            return Err(Error::Message(format!(
+                "can't load the application of '{cmd_name}', so its manifest stays as it is \
+                 (`clapshim refresh {cmd_name} --from-help` reads the `--help` output instead)"
+            )));
+        }
+        Ok(())
     })
 }
 
-fn install_shim_link(shim_exe: &Path, target_path: &Path) -> Result<()> {
+/// A new shim for `target_path`, or none if the right one is there.
+fn new_shim(shim_exe: &Path, target_path: &Path) -> Result<Option<TempFile>> {
+    if is_same_shim(shim_exe, target_path) {
+        return Ok(None);
+    }
+    let new_link = TempFile::next_to(target_path);
     #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(shim_exe, target_path)?;
-    }
+    std::os::unix::fs::symlink(shim_exe, &new_link.0)?;
     #[cfg(not(unix))]
-    {
-        std::fs::copy(shim_exe, target_path)?;
+    std::fs::copy(shim_exe, &new_link.0)?;
+    Ok(Some(new_link))
+}
+
+fn is_same_shim(shim_exe: &Path, target_path: &Path) -> bool {
+    let (Ok(exe), Ok(target)) = (shim_exe.canonicalize(), target_path.canonicalize()) else {
+        return false;
+    };
+    // Without links it's a copy. The one that is running can't be replaced.
+    let is_copy =
+        || std::fs::read(&target).is_ok_and(|a| std::fs::read(&exe).is_ok_and(|b| a == b));
+    exe == target || cfg!(not(unix)) && is_copy()
+}
+
+/// A new version of a file, in the same folder. It's removed unless it was renamed.
+struct TempFile(PathBuf);
+
+impl TempFile {
+    fn next_to(path: &Path) -> Self {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let path = path.with_file_name(format!(".{name}.{}.clapshim-tmp", std::process::id()));
+        let _ = std::fs::remove_file(&path); // of a killed process with this number
+        Self(path)
     }
-    Ok(())
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Restore the original Python CLI script and remove the `clapshim` manifest.
 pub fn unwrap_command(cmd_name: &str, bin_dir: Option<&Path>) -> Result<PathBuf> {
-    let target_path = if let Some(dir) = bin_dir {
-        dir.join(cmd_name)
-    } else {
-        find_command_in_path(cmd_name)?
-    };
-    let dir = target_path.parent().ok_or_else(|| {
-        Error::Message(format!("invalid command path: {}", target_path.display()))
-    })?;
-    let backup_path = backup_path_for(dir, cmd_name);
-    if !backup_path.exists() {
-        return Err(Error::Message(format!(
-            "'{}' does not appear to be wrapped (missing {})",
-            cmd_name,
-            backup_path.display()
-        )));
+    let (target_path, dir) = locate_command(cmd_name, bin_dir)?;
+    let backup_path = backup_path_for(&dir, cmd_name);
+    let _lock = lock(&dir);
+    match state_of(&target_path, &backup_path) {
+        State::NotWrapped | State::NoOriginal => {
+            return Err(Error::Message(format!(
+                "'{}' does not appear to be wrapped (missing {})",
+                cmd_name,
+                backup_path.display()
+            )));
+        }
+        State::Updated => std::fs::remove_file(&backup_path)?, // the script there is newer
+        State::Wrapped => std::fs::rename(&backup_path, &target_path)?,
     }
-    if target_path.exists() || target_path.symlink_metadata().is_ok() {
-        std::fs::remove_file(&target_path)?;
-    }
-    std::fs::rename(&backup_path, &target_path)?;
-    let manifest_path = manifest_path_for(dir, cmd_name);
+    let manifest_path = manifest_path_for(&dir, cmd_name);
     if manifest_path.exists() {
         let _ = std::fs::remove_file(&manifest_path);
     }
@@ -534,19 +709,43 @@ fn shell_quote(path: &str) -> String {
     }
 }
 
+fn refresh_hint(name: &str, bin_dir: &Path) -> String {
+    let bin_dir = shell_quote(&bin_dir.to_string_lossy());
+    format!("clapshim refresh {name} --bin-dir {bin_dir}")
+}
+
 /// Check health of every wrapped command in `bin_dir` (symlink, backup, Python interpreter, freshness).
 pub fn doctor(bin_dir: &Path) -> Result<Vec<DoctorEntry>> {
-    let items = list_wrapped(bin_dir)?;
+    let items = wrapped_manifests(bin_dir)?;
     let mut reports = Vec::with_capacity(items.len());
-    for (_, manifest) in items {
+    for (name, path, manifest) in items {
         let mut issues = Vec::new();
+        let manifest = match manifest {
+            Ok(manifest) => manifest,
+            Err(err) => {
+                issues.push(format!(
+                    "can't read {}: {err}; run `{}`",
+                    path.display(),
+                    refresh_hint(&name, bin_dir)
+                ));
+                reports.push(DoctorEntry { name, issues });
+                continue;
+            }
+        };
         let cmd_path = bin_dir.join(&manifest.name);
         if cmd_path.symlink_metadata().is_err() {
             issues.push(format!("missing shim binary at {}", cmd_path.display()));
         }
         let backup = backup_path_for(bin_dir, &manifest.name);
-        if !backup.exists() {
+        if !has_original(&backup) {
             issues.push(format!("missing original backup at {}", backup.display()));
+        }
+        if state_of(&cmd_path, &backup) == State::Updated {
+            issues.push(format!(
+                "{} isn't clapshim any more, probably after an update of its package; run `{}`",
+                cmd_path.display(),
+                refresh_hint(&manifest.name, bin_dir)
+            ));
         }
         let py_path = Path::new(&manifest.python);
         if py_path.is_absolute() && !py_path.is_file() {
@@ -554,9 +753,8 @@ pub fn doctor(bin_dir: &Path) -> Result<Vec<DoctorEntry>> {
         }
         if manifest.is_stale() {
             issues.push(format!(
-                "manifest is stale (watched Python file changed); run `clapshim refresh {} --bin-dir {}`",
-                manifest.name,
-                shell_quote(&bin_dir.to_string_lossy()),
+                "manifest is stale (watched Python file changed); run `{}`",
+                refresh_hint(&manifest.name, bin_dir)
             ));
         }
         reports.push(DoctorEntry {
@@ -569,6 +767,17 @@ pub fn doctor(bin_dir: &Path) -> Result<Vec<DoctorEntry>> {
 
 /// List all wrapped commands whose manifests exist under `<bin_dir>/../share/clapshim/`.
 pub fn list_wrapped(bin_dir: &Path) -> Result<Vec<(PathBuf, Manifest)>> {
+    let mut items: Vec<_> = wrapped_manifests(bin_dir)?
+        .into_iter()
+        .filter_map(|(_, path, manifest)| Some((path, manifest.ok()?)))
+        .collect();
+    items.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+    Ok(items)
+}
+
+/// The commands with a manifest under `<bin_dir>/../share/clapshim/`: name, path and content,
+/// also if the file can't be read as a manifest.
+pub fn wrapped_manifests(bin_dir: &Path) -> Result<Vec<(String, PathBuf, Result<Manifest>)>> {
     let share_dir = bin_dir
         .parent()
         .unwrap_or(bin_dir)
@@ -579,15 +788,14 @@ pub fn list_wrapped(bin_dir: &Path) -> Result<Vec<(PathBuf, Manifest)>> {
         return Ok(items);
     }
     for entry in std::fs::read_dir(&share_dir)? {
-        let entry = entry?;
-        let path = entry.path();
+        let path = entry?.path();
         if path.extension().and_then(|e| e.to_str()) == Some("json")
-            && let Ok(manifest) = Manifest::load(&path)
+            && let Some(name) = path.file_stem().and_then(|n| n.to_str())
         {
-            items.push((path, manifest));
+            items.push((name.to_string(), path.clone(), Manifest::load(&path)));
         }
     }
-    items.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+    items.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(items)
 }
 
@@ -695,5 +903,25 @@ mod tests {
             detect_python_for_script(&tramp_script),
             fake_py.to_string_lossy()
         );
+    }
+
+    #[test]
+    fn detects_the_interpreter_after_env() {
+        let tmp = TempDir::new().unwrap();
+        let script = tmp.path().join("cli");
+        for (shebang, python) in [
+            ("#!/usr/bin/env python3.14", "python3.14"),
+            // Failed before the fix: `-S` was the interpreter
+            ("#!/usr/bin/env -S python3 -u", "python3"),
+            ("#!/usr/bin/env -S A=1 /opt/pypy3 -u", "/opt/pypy3"),
+            ("#!/usr/bin/env -S uv run --script", "python3"),
+        ] {
+            std::fs::write(&script, format!("{shebang}\n")).unwrap();
+            assert_eq!(detect_python_for_script(&script), python, "{shebang}");
+        }
+        // The one next to the script if `env` starts another program
+        std::fs::write(tmp.path().join("python"), "").unwrap();
+        let sibling = tmp.path().join("python");
+        assert_eq!(detect_python_for_script(&script), sibling.to_string_lossy());
     }
 }

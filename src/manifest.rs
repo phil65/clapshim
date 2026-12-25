@@ -50,6 +50,9 @@ pub struct WrapRecord {
     pub no_direct: bool,
     #[serde(default)]
     pub from_help: bool,
+    /// The interpreter given with `--python`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,6 +232,14 @@ impl Manifest {
             no_direct: disabled_direct(&self.command),
             ..WrapRecord::default()
         }
+    }
+
+    /// Whether it was made from the `--help` output instead of the application itself.
+    pub fn is_from_help(&self) -> bool {
+        let DispatchSpec::Passthrough { reason } = &self.command.dispatch else {
+            return false;
+        };
+        reason.as_deref() == Some("parsed from --help")
     }
 
     /// Returns `true` if any watched Python source file has changed since export.

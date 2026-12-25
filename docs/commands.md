@@ -30,7 +30,8 @@ clapshim itself is in. `--bin-dir DIR` names the folder for all of them.
 | `--from-help` | read the `--help` output instead of inspecting the Python object |
 | `-f`, `--force` | wrap again |
 
-`refresh` uses the options the command was wrapped with; it takes `--no-direct` and `--from-help` to add them.
+`refresh` uses the options the command was wrapped with; it takes `--python`, `--no-direct` and `--from-help`
+to change or add them (`--python` not with `--all`).
 
 ## `completions`
 

@@ -63,6 +63,9 @@ enum Commands {
         /// Explicit bin directory (defaults to PATH lookup / current executable dir)
         #[arg(long)]
         bin_dir: Option<PathBuf>,
+        /// Explicit Python interpreter to run clinspector with
+        #[arg(long, conflicts_with = "all")]
+        python: Option<String>,
         /// Disable direct lazy dispatch
         #[arg(long)]
         no_direct: bool,
@@ -367,25 +370,33 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
             command,
             all,
             bin_dir,
+            python,
             no_direct,
             from_help,
         } => {
             if all {
                 let dir = resolve_bin_dir(bin_dir.as_deref());
-                for (_, manifest) in wrap::list_wrapped(&dir)? {
-                    let (mp, updated) = wrap::refresh_command(
-                        &manifest.name,
-                        Some(&dir),
-                        Some(&manifest.python),
-                        no_direct,
-                        from_help,
-                    )?;
-                    println!("Refreshed '{}' -> {}", updated.name, mp.display());
+                let mut has_failed = false;
+                for (name, _, _) in wrap::wrapped_manifests(&dir)? {
+                    match wrap::refresh_command(&name, Some(&dir), None, no_direct, from_help) {
+                        Ok((mp, updated)) => {
+                            println!("Refreshed '{}' -> {}", updated.name, mp.display());
+                        }
+                        Err(err) => {
+                            has_failed = true;
+                            eprintln!("clapshim: can't refresh '{name}': {err}");
+                        }
+                    }
                 }
-                Ok(ExitCode::SUCCESS)
+                Ok(ExitCode::from(u8::from(has_failed)))
             } else if let Some(cmd) = command {
-                let (mp, updated) =
-                    wrap::refresh_command(&cmd, bin_dir.as_deref(), None, no_direct, from_help)?;
+                let (mp, updated) = wrap::refresh_command(
+                    &cmd,
+                    bin_dir.as_deref(),
+                    python.as_deref(),
+                    no_direct,
+                    from_help,
+                )?;
                 println!("Refreshed '{}' -> {}", updated.name, mp.display());
                 Ok(ExitCode::SUCCESS)
             } else {
@@ -396,12 +407,19 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
         }
         Commands::List { bin_dir, verbose } => {
             let dir = resolve_bin_dir(bin_dir.as_deref());
-            let items = wrap::list_wrapped(&dir)?;
+            let items = wrap::wrapped_manifests(&dir)?;
             if items.is_empty() {
                 println!("No wrapped commands found for {}", dir.display());
                 return Ok(ExitCode::SUCCESS);
             }
-            for (_, manifest) in items {
+            for (name, _, manifest) in items {
+                let manifest = match manifest {
+                    Ok(manifest) => manifest,
+                    Err(err) => {
+                        println!("{name:<20} {:<10} unreadable ({err})", "-");
+                        continue;
+                    }
+                };
                 let (direct, passthrough) = count_dispatch_modes(&manifest.command);
                 let status = if manifest.is_stale() {
                     "stale"
