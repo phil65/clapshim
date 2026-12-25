@@ -10,7 +10,7 @@ use clapshim::manifest::Manifest;
 use tempfile::TempDir;
 
 /// A folder with commands of a fake Python, which "exports" what its file `export` contains, or
-/// fails without one. The scripts print their content.
+/// fails without one. Before that, it runs `hook` once. The scripts print their content.
 struct Env {
     dir: TempDir,
 }
@@ -45,6 +45,7 @@ echo "$*" >> "$0.log"
 out=""; prev=""
 for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
 dir="$(dirname "$0")"
+[ -e "$dir/hook" ] && { mv "$dir/hook" "$dir/hook.sh"; sh "$dir/hook.sh"; }
 cat "$dir/export" > "$out" || { echo "export failed" >&2; exit 1; }
 "#,
         );
@@ -56,6 +57,11 @@ cat "$dir/export" > "$out" || { echo "export failed" >&2; exit 1; }
         std::fs::write(self.path().join("export"), manifest).unwrap();
     }
 
+    /// Runs a shell script during the next export, as if something else happened at that moment.
+    fn during_export(&self, script: &str) {
+        std::fs::write(self.path().join("hook"), script).unwrap();
+    }
+
     fn install(&self, name: &str, content: &str) -> PathBuf {
         let script = self.bin().join(name);
         let python = self.path().join("py");
@@ -64,7 +70,11 @@ cat "$dir/export" > "$out" || { echo "export failed" >&2; exit 1; }
     }
 
     fn clapshim(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_clapshim"))
+        self.run(Path::new(env!("CARGO_BIN_EXE_clapshim")), args)
+    }
+
+    fn run(&self, clapshim: &Path, args: &[&str]) -> Output {
+        Command::new(clapshim)
             .args(args)
             .args(["--bin-dir", self.bin().to_str().unwrap()])
             // no `uv` and `python3`, which the fallbacks would use
@@ -444,4 +454,128 @@ fn clapshim_without_an_original_is_not_wrapped_again() {
         let error = env.fails(&[command, "tool"]);
         assert!(error.contains("no original script"), "{error}");
     }
+}
+
+#[test]
+fn an_update_of_clapshim_itself_keeps_the_scripts() {
+    // `clapshim -> clapshim-1`, as some package managers do it: the commands are links to
+    // `clapshim-1`. After an update, they counted as new scripts, and `unwrap` deleted the backup.
+    let env = Env::new();
+    let script = env.install("tool", "one");
+    let update_clapshim = |version: &str| {
+        let binary = env.path().join(version);
+        copy_executable(Path::new(env!("CARGO_BIN_EXE_clapshim")), &binary);
+        let link = env.path().join("clapshim");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(binary, &link).unwrap();
+        link
+    };
+    let run = |clapshim: &Path, command: &str| {
+        let out = env.run(clapshim, &[command, "tool"]);
+        assert!(out.status.success(), "{}", output(&out));
+    };
+    run(&update_clapshim("clapshim-1"), "wrap");
+    let clapshim = update_clapshim("clapshim-2");
+    let out = env.run(&clapshim, &["doctor"]);
+    assert!(out.status.success(), "{}", output(&out));
+    run(&clapshim, "refresh");
+    let link = std::fs::read_link(&script).unwrap();
+    assert!(link.ends_with("clapshim-2"), "{}", link.display());
+    assert_eq!(env.call("tool"), "one");
+    run(&update_clapshim("clapshim-3"), "unwrap");
+    assert!(!script.is_symlink());
+    assert_eq!(env.call("tool"), "one");
+}
+
+#[test]
+fn another_change_during_the_export_loses_no_script() {
+    let env = Env::new();
+    let script = env.install("tool", "one");
+    let backup = env.bin().join(".tool.clapshim-orig");
+    let clapshim = |command: &str| {
+        let (exe, bin) = (env!("CARGO_BIN_EXE_clapshim"), env.bin());
+        format!("'{exe}' {command} tool --bin-dir '{}'\n", bin.display())
+    };
+    // `install` is outside the folder until the hook moves it to its place
+    let new_script = |content: &str| {
+        let path = env.install("new", content);
+        std::fs::rename(path, env.path().join("new")).unwrap();
+        let (from, to) = (env.path().join("new"), script.display());
+        format!("mv -f '{}' '{to}'\n", from.display())
+    };
+
+    // Two calls at once: the second one took the link of the first one for the script
+    env.during_export(&clapshim("wrap"));
+    env.ok(&["wrap", "tool"]);
+    assert!(!backup.is_symlink());
+    assert_eq!(env.call("tool"), "one");
+    std::fs::remove_file(&script).unwrap();
+    env.install("tool", "two");
+    env.during_export(&clapshim("refresh"));
+    env.ok(&["refresh", "tool"]);
+    assert!(!backup.is_symlink());
+    assert_eq!(env.call("tool"), "two");
+
+    // An update of the package: its script was overwritten
+    env.during_export(&new_script("three"));
+    env.ok(&["refresh", "tool"]);
+    assert_eq!(env.call("tool"), "three");
+
+    // `unwrap`: the link replaced the restored script
+    env.during_export(&clapshim("unwrap"));
+    let error = env.fails(&["refresh", "tool"]);
+    assert!(error.contains("changed by another call"), "{error}");
+    assert!(!script.is_symlink() && !env.manifest_path("tool").exists());
+    assert_eq!(env.call("tool"), "three");
+}
+
+#[test]
+fn a_script_can_mention_the_backups_of_clapshim() {
+    // Without the fix, it counted as clapshim, and `refresh` deleted the one of an update.
+    let env = Env::new();
+    let script = env.install("tool", "# removes .x.clapshim-orig\none");
+    env.ok(&["wrap", "tool"]);
+    std::fs::remove_file(&script).unwrap();
+    env.install("tool", "# removes .x.clapshim-orig\ntwo");
+    env.ok(&["refresh", "tool"]);
+    assert_eq!(env.call("tool"), "two");
+}
+
+#[test]
+fn only_a_script_counts_as_the_original() {
+    let env = Env::new();
+    let script = env.install("tool", "one");
+    let backup = env.bin().join(".tool.clapshim-orig");
+    env.ok(&["wrap", "tool"]);
+    // An update that failed because the disk is full
+    std::fs::remove_file(&script).unwrap();
+    std::fs::write(&script, "").unwrap();
+    env.ok(&["refresh", "tool"]);
+    assert_eq!(env.call("tool"), "one");
+    // A link to clapshim has replaced the backup
+    std::fs::remove_file(&backup).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_clapshim"), &backup).unwrap();
+    env.fails(&["doctor"]);
+    env.fails(&["refresh", "tool"]);
+    env.fails(&["unwrap", "tool"]);
+    std::fs::remove_file(&script).unwrap();
+    env.install("tool", "two");
+    env.ok(&["refresh", "tool"]);
+    assert_eq!(env.call("tool"), "two");
+}
+
+#[test]
+fn a_command_that_is_a_link_stays_one() {
+    // like the commands of `uv tool` and `pipx`
+    let env = Env::new();
+    let link = env.install("tool", "one");
+    std::fs::rename(&link, env.path().join("tool")).unwrap();
+    std::os::unix::fs::symlink("../tool", &link).unwrap();
+    env.ok(&["wrap", "tool"]);
+    env.ok(&["refresh", "tool"]);
+    assert_eq!(env.call("tool"), "one");
+    env.ok(&["unwrap", "tool"]);
+    assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("../tool"));
+    let names = std::fs::read_dir(env.bin()).unwrap();
+    assert_eq!(names.count(), 1);
 }

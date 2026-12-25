@@ -322,7 +322,7 @@ fn locate_command(cmd_name: &str, bin_dir: Option<&Path>) -> Result<(PathBuf, Pa
 enum State {
     /// Another program, without a backup
     NotWrapped,
-    /// clapshim or nothing, and the backup of the original script
+    /// clapshim or nothing (also an empty file), and the backup of the original script
     Wrapped,
     /// A script that an update of the package has put over clapshim, and an outdated backup
     Updated,
@@ -331,26 +331,39 @@ enum State {
 }
 
 fn state_of(target_path: &Path, backup_path: &Path) -> State {
-    match (is_shim(target_path), backup_path.exists()) {
+    let is_empty = |path: &Path| path.metadata().map_or(true, |file| file.len() == 0);
+    match (is_shim(target_path), has_original(backup_path)) {
         (true, false) => State::NoOriginal,
         (false, false) => State::NotWrapped,
-        (false, true) if target_path.exists() => State::Updated,
+        (false, true) if !is_empty(target_path) => State::Updated,
         (_, true) => State::Wrapped,
     }
 }
 
+fn has_original(backup_path: &Path) -> bool {
+    backup_path.exists() && !is_shim(backup_path)
+}
+
 /// Whether it's clapshim: a link to it, or on Windows a copy.
 fn is_shim(path: &Path) -> bool {
-    match std::fs::read_link(path) {
-        Ok(link) => {
-            let is_running_one = || std::env::current_exe().is_ok_and(|exe| exe == link);
-            link.file_stem().is_some_and(|name| name == "clapshim") || is_running_one()
-        }
-        Err(_) => std::fs::read(path).is_ok_and(|content| {
-            let marker = ORIG_SUFFIX.as_bytes();
-            content.windows(marker.len()).any(|part| part == marker)
-        }),
+    let has_name = |link: PathBuf| link.ends_with("clapshim") || link.ends_with("clapshim.exe");
+    if std::fs::read_link(path).is_ok_and(has_name) {
+        return true; // also if clapshim is gone
     }
+    // Another link, a file with a version in its name or a copy. A script can mention the suffix.
+    std::fs::read(path).is_ok_and(|content| {
+        let marker = ORIG_SUFFIX.as_bytes();
+        let is_binary = !content.starts_with(b"#!") && content.iter().take(64).any(|b| *b == 0);
+        is_binary && content.windows(marker.len()).any(|part| part == marker)
+    })
+}
+
+/// Only one clapshim at a time changes the files of a folder, until this is dropped. Where a folder
+/// can't be locked (Windows), it's none.
+fn lock(dir: &Path) -> Option<std::fs::File> {
+    let dir = std::fs::File::open(dir).ok()?;
+    dir.lock().ok()?;
+    Some(dir)
 }
 
 /// Wrap an installed Python CLI `<cmd_name>` with a native `clapshim` symlink.
@@ -422,14 +435,49 @@ fn wrap_and_check(
         python: opts.python.map(absolute_python).transpose()?,
     });
     std::fs::write(&new_manifest.0, serde_json::to_string_pretty(&manifest)?)?;
-    std::fs::rename(&new_manifest.0, &manifest_path)?;
 
-    if state != State::Wrapped {
-        std::fs::rename(&target_path, &backup_path)?;
+    // The export takes time: another call or an update of the package may have been faster
+    let _lock = lock(&bin_dir);
+    let new_state = state_of(&target_path, &backup_path);
+    let is_unwrapped = state != State::NotWrapped && new_state == State::NotWrapped;
+    if is_unwrapped || new_state == State::NoOriginal {
+        return Err(Error::Message(format!(
+            "'{}' was changed by another call in the meantime",
+            opts.cmd_name
+        )));
     }
-    install_shim_link(&std::env::current_exe()?, &target_path)?;
-
+    // Everything that can fail comes first. The script is always at one of the two paths.
+    let original = match new_state {
+        State::NotWrapped | State::Updated => Some(second_name(&target_path, &backup_path)?),
+        State::Wrapped | State::NoOriginal => None,
+    };
+    let shim = new_shim(&std::env::current_exe()?, &target_path)?;
+    std::fs::rename(&new_manifest.0, &manifest_path)?;
+    if let Some(original) = original
+        && !is_shim(&original.0)
+    {
+        std::fs::rename(&original.0, &backup_path)?;
+    }
+    if let Some(shim) = shim {
+        std::fs::rename(&shim.0, &target_path)?;
+    }
     Ok((manifest_path, manifest))
+}
+
+/// The same script as `path` under a temporary name next to `backup_path`: a hard link, or a copy
+/// if the file system has none.
+fn second_name(path: &Path, backup_path: &Path) -> Result<TempFile> {
+    let second = TempFile::next_to(backup_path);
+    if std::fs::hard_link(path, &second.0).is_ok() {
+        return Ok(second);
+    }
+    #[cfg(unix)]
+    if let Ok(link) = std::fs::read_link(path) {
+        std::os::unix::fs::symlink(link, &second.0)?;
+        return Ok(second);
+    }
+    std::fs::copy(path, &second.0)?;
+    Ok(second)
 }
 
 /// `venv/bin/python` for a call from another folder; `python3.14` is looked up on the `PATH`.
@@ -491,18 +539,17 @@ pub fn refresh_command(
     })
 }
 
-/// Make `target_path` the shim. An existing one is replaced in one step, and only if it's another.
-fn install_shim_link(shim_exe: &Path, target_path: &Path) -> Result<()> {
+/// A new shim for `target_path`, or none if the right one is there.
+fn new_shim(shim_exe: &Path, target_path: &Path) -> Result<Option<TempFile>> {
     if is_same_shim(shim_exe, target_path) {
-        return Ok(());
+        return Ok(None);
     }
     let new_link = TempFile::next_to(target_path);
     #[cfg(unix)]
     std::os::unix::fs::symlink(shim_exe, &new_link.0)?;
     #[cfg(not(unix))]
     std::fs::copy(shim_exe, &new_link.0)?;
-    std::fs::rename(&new_link.0, target_path)?;
-    Ok(())
+    Ok(Some(new_link))
 }
 
 fn is_same_shim(shim_exe: &Path, target_path: &Path) -> bool {
@@ -521,7 +568,9 @@ struct TempFile(PathBuf);
 impl TempFile {
     fn next_to(path: &Path) -> Self {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        Self(path.with_file_name(format!(".{name}.{}.clapshim-tmp", std::process::id())))
+        let path = path.with_file_name(format!(".{name}.{}.clapshim-tmp", std::process::id()));
+        let _ = std::fs::remove_file(&path); // of a killed process with this number
+        Self(path)
     }
 }
 
@@ -535,20 +584,17 @@ impl Drop for TempFile {
 pub fn unwrap_command(cmd_name: &str, bin_dir: Option<&Path>) -> Result<PathBuf> {
     let (target_path, dir) = locate_command(cmd_name, bin_dir)?;
     let backup_path = backup_path_for(&dir, cmd_name);
-    if !backup_path.exists() {
-        return Err(Error::Message(format!(
-            "'{}' does not appear to be wrapped (missing {})",
-            cmd_name,
-            backup_path.display()
-        )));
-    }
-    if state_of(&target_path, &backup_path) == State::Updated {
-        std::fs::remove_file(&backup_path)?; // the script there is newer
-    } else {
-        if target_path.symlink_metadata().is_ok() {
-            std::fs::remove_file(&target_path)?;
+    let _lock = lock(&dir);
+    match state_of(&target_path, &backup_path) {
+        State::NotWrapped | State::NoOriginal => {
+            return Err(Error::Message(format!(
+                "'{}' does not appear to be wrapped (missing {})",
+                cmd_name,
+                backup_path.display()
+            )));
         }
-        std::fs::rename(&backup_path, &target_path)?;
+        State::Updated => std::fs::remove_file(&backup_path)?, // the script there is newer
+        State::Wrapped => std::fs::rename(&backup_path, &target_path)?,
     }
     let manifest_path = manifest_path_for(&dir, cmd_name);
     if manifest_path.exists() {
@@ -683,7 +729,7 @@ pub fn doctor(bin_dir: &Path) -> Result<Vec<DoctorEntry>> {
             issues.push(format!("missing shim binary at {}", cmd_path.display()));
         }
         let backup = backup_path_for(bin_dir, &manifest.name);
-        if !backup.exists() {
+        if !has_original(&backup) {
             issues.push(format!("missing original backup at {}", backup.display()));
         }
         if state_of(&cmd_path, &backup) == State::Updated {
