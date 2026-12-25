@@ -6,7 +6,7 @@ argparse): `--help`, argument errors and shell completions without starting Pyth
 === "uv"
 
     ```bash
-    uv tool install clapshim
+    uv tool install clapshim   # not `uvx`: wrapped commands link to the installed program
     ```
 
 === "pip"

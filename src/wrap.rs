@@ -399,6 +399,8 @@ fn wrap_and_check(
         )));
     }
 
+    let shim_exe = permanent_clapshim(&target_path)?;
+
     let source_script = if state == State::Wrapped {
         &backup_path
     } else {
@@ -454,7 +456,7 @@ fn wrap_and_check(
         State::NotWrapped | State::Updated => Some(second_name(&target_path, &backup_path)?),
         State::Wrapped | State::NoOriginal => None,
     };
-    let shim = new_shim(&std::env::current_exe()?, &target_path)?;
+    let shim = new_shim(&shim_exe, &target_path)?;
     std::fs::rename(&new_manifest.0, &manifest_path)?;
     if let Some(original) = original
         && !is_shim(&original.0)
@@ -540,6 +542,37 @@ pub fn refresh_command(
         }
         Ok(())
     })
+}
+
+/// The clapshim a command can link to: this one, or the one it already links to if this one is only
+/// there for a short time.
+fn permanent_clapshim(target_path: &Path) -> Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    // On Windows the command is a copy
+    if cfg!(not(unix)) || !is_in_uv_cache(&exe) {
+        return Ok(exe);
+    }
+    match target_path.canonicalize() {
+        Ok(shim) if is_shim(target_path) && !is_in_uv_cache(&shim) => Ok(shim),
+        _ => Err(Error::Message(
+            "the command would link to this clapshim, which is in uv's cache and can be deleted \
+             at any time (`uvx`); install it with `uv tool install clapshim`"
+                .to_string(),
+        )),
+    }
+}
+
+/// Whether a program is in an environment that `uvx` or `uv run --with` has made for one call:
+/// `~/.cache/uv/archive-v0/<id>/bin/clapshim`
+fn is_in_uv_cache(exe: &Path) -> bool {
+    let is_bucket = |name: &str| {
+        let parts = name.split_once("-v");
+        parts.is_some_and(|(kind, version)| {
+            ["archive", "environments", "builds"].contains(&kind) && version.parse::<u32>().is_ok()
+        })
+    };
+    exe.components()
+        .any(|part| part.as_os_str().to_str().is_some_and(is_bucket))
 }
 
 /// A new shim for `target_path`, or none if the right one is there.
@@ -738,6 +771,12 @@ pub fn doctor(bin_dir: &Path) -> Result<Vec<DoctorEntry>> {
         let cmd_path = command_in(bin_dir, &manifest.name, cfg!(windows));
         if cmd_path.symlink_metadata().is_err() {
             issues.push(format!("missing shim binary at {}", cmd_path.display()));
+        } else if !cmd_path.exists() {
+            issues.push(format!(
+                "{} links to a clapshim that isn't there any more; run `{}`",
+                cmd_path.display(),
+                refresh_hint(&manifest.name, bin_dir)
+            ));
         }
         let backup = backup_path_for(bin_dir, &manifest.name);
         if !has_original(&backup) {
