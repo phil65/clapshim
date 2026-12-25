@@ -179,12 +179,18 @@ fn resolve_bin_dir(explicit: Option<&Path>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+fn is_json(extension: &std::ffi::OsStr) -> bool {
+    extension.eq_ignore_ascii_case("json")
+}
+
 fn load_target_manifest(
     target: &str,
     bin_dir: Option<&Path>,
 ) -> clapshim::manifest::Result<Manifest> {
     let as_path = Path::new(target);
-    if as_path.is_file() {
+    // `demo` is the command, also next to a file or folder `demo`; `./demo` or `demo.json` a file
+    let is_path = as_path.components().count() > 1 || as_path.extension().is_some_and(is_json);
+    if is_path && as_path.is_file() {
         return Manifest::load(as_path);
     }
     if let Some(dir) = bin_dir {

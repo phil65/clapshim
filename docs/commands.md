@@ -12,7 +12,8 @@
 | `clapshim run MANIFEST [ARGS]…` | run a manifest file without wrapping anything |
 | `clapshim compile COMMAND --out DIR` | write a Cargo project with the manifest built in |
 
-`completions` and `compile` also take the path of a manifest file instead of a command.
+`completions` and `compile` also take a manifest file instead of a command: a path with a folder
+(`./demo`), or a name that ends in `.json`.
 
 ## Finding the command
 
