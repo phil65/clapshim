@@ -202,6 +202,7 @@ impl Manifest {
             });
         }
         name_by_key(&mut manifest.command);
+        crate::cleo::complete(&mut manifest.command);
         Ok(manifest)
     }
 

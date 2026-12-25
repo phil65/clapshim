@@ -1,4 +1,5 @@
 pub mod builder;
+mod cleo;
 pub mod codegen;
 pub mod exec;
 pub mod manifest;

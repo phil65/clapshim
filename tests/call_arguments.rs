@@ -477,3 +477,69 @@ fn an_equals_sign_after_a_short_option_is_kept() {
         assert_eq!(demo.call(args), kwargs);
     }
 }
+
+#[test]
+fn cleo_applications_have_namespaces_list_and_global_options() {
+    // Failed before the fix: `cache clear` was one name with a space, `list` and the options every
+    // Cleo command takes were unknown, and the bash completions panicked.
+    let command = |name: &str, params: Value| {
+        let command = json!({"name": name, "description": "Do it", "has_callback": true,
+                             "params": params});
+        (name.to_string(), command)
+    };
+    let target = json!({"name": "target", "param_type_name": "argument"});
+    let fast = json!({"name": "fast", "opts": ["-f", "--fast"], "is_flag": true});
+    let mut commands: serde_json::Map<String, Value> = [
+        command("build", json!([target, fast])),
+        command("cache clear", json!([])),
+        command("cache list", json!([target])),
+        command("env", json!([])),
+        command("env info", json!([])),
+        command("help", json!([target])),
+    ]
+    .into_iter()
+    .collect();
+    commands.insert(
+        "old one".to_string(),
+        json!({"name": "old one", "hidden": true, "has_callback": true}),
+    );
+    let demo = Program::new(json!({
+        "name": "demo",
+        "usage": "demo [options] [--] <command> [<arguments>]",
+        "params": [{"name": "namespace", "param_type_name": "argument"}],
+        "subcommands": commands,
+    }));
+    demo.assert_passed(&[
+        &["build"],
+        &["build", "-n", "x"],
+        &["-n", "build"],
+        &["build", "-vvv", "--no-ansi", "x"],
+        &["build", "-fv"],
+        &["build", "x", "--version"],
+        &["cache", "clear"],
+        &["cache", "clear", "-q"],
+        &["cache", "list", "x"],
+        &["env"],
+        &["env", "info"],
+        &["old", "one"],
+        &["list"],
+        &["list", "cache"],
+        &["help", "build"],
+        &[],
+        &["--version"],
+    ]);
+    demo.assert_rejected(&[
+        &["typo"],
+        &["cache", "typo"],
+        &["build", "--typo"],
+        &["build", "x", "y"],
+    ]);
+    let help = String::from_utf8(demo.output(&["--help"], &[]).stdout).unwrap();
+    assert!(help.contains("\n  cache"), "{help}");
+    assert!(help.contains("Global options:\n  -q, --quiet"), "{help}");
+    assert!(
+        !help.contains("namespace") && !help.contains("\n  old"),
+        "{help}"
+    );
+    assert!(demo.completions("bash").contains("--no-interaction"));
+}
