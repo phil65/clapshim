@@ -311,12 +311,14 @@ fn locate_command(cmd_name: &str, bin_dir: Option<&Path>) -> Result<(PathBuf, Pa
 
 /// Wrap an installed Python CLI `<cmd_name>` with a native `clapshim` symlink.
 pub fn wrap_command(opts: WrapOptions<'_>) -> Result<(PathBuf, Manifest)> {
-    wrap_and_check(&opts, |_| Ok(()))
+    wrap_and_check(&opts, None, |_| Ok(()))
 }
 
-/// [`wrap_command`]; nothing changes if `check` rejects the new manifest.
+/// [`wrap_command`]; nothing changes if `check` rejects the new manifest. `known_python` has worked
+/// before, but isn't an option of the user.
 fn wrap_and_check(
     opts: &WrapOptions<'_>,
+    known_python: Option<&str>,
     check: impl FnOnce(&Manifest) -> Result<()>,
 ) -> Result<(PathBuf, Manifest)> {
     let (target_path, bin_dir) = locate_command(opts.cmd_name, opts.bin_dir)?;
@@ -343,6 +345,7 @@ fn wrap_and_check(
     }
     let python = opts
         .python
+        .or(known_python)
         .map(ToString::to_string)
         .unwrap_or_else(|| detect_python_for_script(source_script));
 
@@ -365,6 +368,7 @@ fn wrap_and_check(
         app: opts.app_spec.map(ToString::to_string),
         no_direct: !opts.allow_direct,
         from_help: opts.from_help,
+        python: opts.python.map(absolute_python).transpose()?,
     });
     std::fs::write(&new_manifest.0, serde_json::to_string_pretty(&manifest)?)?;
     std::fs::rename(&new_manifest.0, &manifest_path)?;
@@ -375,6 +379,14 @@ fn wrap_and_check(
     install_shim_link(&std::env::current_exe()?, &target_path)?;
 
     Ok((manifest_path, manifest))
+}
+
+/// `venv/bin/python` for a call from another folder; `python3.14` is looked up on the `PATH`.
+fn absolute_python(python: &str) -> Result<String> {
+    if Path::new(python).components().count() == 1 {
+        return Ok(python.to_string());
+    }
+    Ok(std::path::absolute(python)?.to_string_lossy().into_owned())
 }
 
 /// Re-export the manifest of a wrapped command with the options it was wrapped with; the
@@ -393,18 +405,27 @@ pub fn refresh_command(
         .as_ref()
         .map(Manifest::recorded_wrap_options)
         .unwrap_or_default();
+    let is_file = |python: &&str| Path::new(python).is_file();
+    let is_name = |python: &&str| Path::new(python).components().count() == 1;
+    let recorded_python = recorded
+        .python
+        .as_deref()
+        .filter(|p| is_name(p) || is_file(p));
+    // Without a record (`--python` wasn't one before): what the application was loaded with
+    let from_app = old.as_ref().filter(|old| !old.is_from_help());
+    let known_python = from_app.map(|old| old.python.as_str()).filter(is_file);
     let options = WrapOptions {
         cmd_name,
         bin_dir: Some(&dir),
-        python,
+        python: python.or(recorded_python),
         app_spec: recorded.app.as_deref(),
         allow_direct: !(no_direct || recorded.no_direct),
         from_help: from_help || recorded.from_help,
         force: true,
     };
     // Without the application, there's only the `--help` output, or even just a traceback
-    let has_app = old.is_some_and(|old| !old.is_from_help());
-    wrap_and_check(&options, |new| {
+    let has_app = from_app.is_some();
+    wrap_and_check(&options, known_python, |new| {
         if has_app && new.is_from_help() && !options.from_help {
             return Err(Error::Message(format!(
                 "can't load the application of '{cmd_name}', so its manifest stays as it is \

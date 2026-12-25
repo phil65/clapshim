@@ -50,6 +50,9 @@ pub struct WrapRecord {
     pub no_direct: bool,
     #[serde(default)]
     pub from_help: bool,
+    /// The interpreter given with `--python`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

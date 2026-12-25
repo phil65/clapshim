@@ -279,3 +279,50 @@ printf '{"schema_version":1,"name":"tool","python":"/tmp/gone/python","entrypoin
     let python = env.path().join("py");
     assert_eq!(env.manifest("tool").python, python.to_str().unwrap());
 }
+
+#[test]
+fn refresh_remembers_the_interpreter() {
+    // Failed before the fix: `refresh` looked for an interpreter again and found one in which the
+    // program isn't installed.
+    let env = Env::new();
+    env.install("tool", "one");
+    let other = env.write_python("other");
+    let exports = |log: &str| {
+        let log = std::fs::read_to_string(env.path().join(log)).unwrap_or_default();
+        log.lines().filter(|l| l.starts_with("-m")).count()
+    };
+    // relative to another folder than the one of `refresh`
+    let out = Command::new(env!("CARGO_BIN_EXE_clapshim"))
+        .args(["wrap", "tool", "--python", "./other"])
+        .args(["--bin-dir", env.bin().to_str().unwrap()])
+        .current_dir(env.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", output(&out));
+    env.ok(&["refresh", "tool"]);
+    env.ok(&["refresh", "--all"]);
+    assert_eq!((exports("other.log"), exports("py.log")), (3, 0));
+
+    let third = env.write_python("third");
+    env.ok(&["refresh", "tool", "--python", third.to_str().unwrap()]);
+    env.ok(&["refresh", "tool"]);
+    assert_eq!((exports("third.log"), exports("other.log")), (2, 3));
+
+    // The one of the script if it's gone
+    std::fs::remove_file(third).unwrap();
+    env.ok(&["refresh", "tool"]);
+    assert_eq!(exports("py.log"), 1);
+
+    // An older manifest has no record, but the interpreter that worked
+    let path = env.manifest_path("tool");
+    let mut json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    json["python"] = serde_json::json!(other);
+    json["wrap_options"]
+        .as_object_mut()
+        .unwrap()
+        .remove("python");
+    std::fs::write(&path, json.to_string()).unwrap();
+    env.ok(&["refresh", "tool"]);
+    assert_eq!((exports("other.log"), exports("py.log")), (4, 1));
+}

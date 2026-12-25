@@ -63,6 +63,9 @@ enum Commands {
         /// Explicit bin directory (defaults to PATH lookup / current executable dir)
         #[arg(long)]
         bin_dir: Option<PathBuf>,
+        /// Explicit Python interpreter to run clinspector with
+        #[arg(long, conflicts_with = "all")]
+        python: Option<String>,
         /// Disable direct lazy dispatch
         #[arg(long)]
         no_direct: bool,
@@ -343,6 +346,7 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
             command,
             all,
             bin_dir,
+            python,
             no_direct,
             from_help,
         } => {
@@ -352,7 +356,7 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
                     let (mp, updated) = wrap::refresh_command(
                         &manifest.name,
                         Some(&dir),
-                        Some(&manifest.python),
+                        None,
                         no_direct,
                         from_help,
                     )?;
@@ -360,8 +364,13 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
                 }
                 Ok(ExitCode::SUCCESS)
             } else if let Some(cmd) = command {
-                let (mp, updated) =
-                    wrap::refresh_command(&cmd, bin_dir.as_deref(), None, no_direct, from_help)?;
+                let (mp, updated) = wrap::refresh_command(
+                    &cmd,
+                    bin_dir.as_deref(),
+                    python.as_deref(),
+                    no_direct,
+                    from_help,
+                )?;
                 println!("Refreshed '{}' -> {}", updated.name, mp.display());
                 Ok(ExitCode::SUCCESS)
             } else {
