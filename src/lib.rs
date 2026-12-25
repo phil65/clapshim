@@ -231,8 +231,9 @@ pub fn dispatch_manifest_with_dir(
         ) => {
             let kwargs = builder::extract_kwargs(leaf_spec, leaf_matches);
             let mut coercions = coercions.clone();
-            for name in builder::params_without_value(leaf_spec, leaf_matches) {
-                coercions.insert(name, "default".to_string());
+            for name in builder::params_not_given(leaf_spec, leaf_matches) {
+                let tag = coercions.entry(name).or_insert_with(|| "raw".to_string());
+                tag.insert_str(0, "default:");
             }
             exec::exec_direct(manifest, raw_args, module, qualname, &kwargs, &coercions)
         }

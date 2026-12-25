@@ -27,6 +27,7 @@ Preview with `uvx zensical serve`. Links between README sections use the site's 
   Both Python snippets drop the cwd entry `python -c` adds to `sys.path` (a console script never
   imports from the cwd). Passthrough exits like `sys.exit(main())`; direct dispatch mirrors Click's
   standalone mode (return value ignored, `Exit` / `Abort` / `ClickException` -> exit code + message).
+  Parameters that weren't given get the function's own default: the manifest has the one from `wrap`.
 - `src/lib.rs` — `dispatch_manifest*`; `dispatch_os_args` (multicall entry) passes arguments that are
   not valid Unicode straight to Python (`clap` can't parse them; `env::args()` would panic).
 - `src/wrap.rs` — `wrap` / `unwrap` / `refresh` / `list` / `completions` management commands.
