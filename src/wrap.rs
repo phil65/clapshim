@@ -711,74 +711,6 @@ pub fn doctor(bin_dir: &Path) -> Result<Vec<DoctorEntry>> {
     Ok(reports)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    #[test]
-    fn detects_uv_tool_share_path_and_sh_trampoline() {
-        let tmp = TempDir::new().unwrap();
-        let fake_py_dir = tmp
-            .path()
-            .join("share")
-            .join("uv")
-            .join("tools")
-            .join("demo")
-            .join("bin");
-        std::fs::create_dir_all(&fake_py_dir).unwrap();
-        let fake_py = fake_py_dir.join("python");
-        std::fs::write(&fake_py, "").unwrap();
-
-        // Direct shebang containing `/share/` must NOT be mistaken for `/sh`
-        let direct_script = tmp.path().join("direct_cli");
-        std::fs::write(
-            &direct_script,
-            format!("#!{}\nimport sys\n", fake_py.display()),
-        )
-        .unwrap();
-        assert_eq!(
-            detect_python_for_script(&direct_script),
-            fake_py.to_string_lossy()
-        );
-
-        // `#!/bin/sh` + `'''exec' "/path/to/python" "$0" "$@"` trampoline
-        let tramp_script = tmp.path().join("tramp_cli");
-        std::fs::write(
-            &tramp_script,
-            format!(
-                "#!/bin/sh\n'''exec' \"{}\" \"$0\" \"$@\"\n' '''\n",
-                fake_py.display()
-            ),
-        )
-        .unwrap();
-        assert_eq!(
-            detect_python_for_script(&tramp_script),
-            fake_py.to_string_lossy()
-        );
-    }
-
-    #[test]
-    fn detects_the_interpreter_after_env() {
-        let tmp = TempDir::new().unwrap();
-        let script = tmp.path().join("cli");
-        for (shebang, python) in [
-            ("#!/usr/bin/env python3.14", "python3.14"),
-            // Failed before the fix: `-S` was the interpreter
-            ("#!/usr/bin/env -S python3 -u", "python3"),
-            ("#!/usr/bin/env -S A=1 /opt/pypy3 -u", "/opt/pypy3"),
-            ("#!/usr/bin/env -S uv run --script", "python3"),
-        ] {
-            std::fs::write(&script, format!("{shebang}\n")).unwrap();
-            assert_eq!(detect_python_for_script(&script), python, "{shebang}");
-        }
-        // The one next to the script if `env` starts another program
-        std::fs::write(tmp.path().join("python"), "").unwrap();
-        let sibling = tmp.path().join("python");
-        assert_eq!(detect_python_for_script(&script), sibling.to_string_lossy());
-    }
-}
-
 /// List all wrapped commands whose manifests exist under `<bin_dir>/../share/clapshim/`.
 pub fn list_wrapped(bin_dir: &Path) -> Result<Vec<(PathBuf, Manifest)>> {
     let mut items: Vec<_> = wrapped_manifests(bin_dir)?
@@ -870,4 +802,72 @@ pub fn bench_command(
         shim_median_ms,
         speedup,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn detects_uv_tool_share_path_and_sh_trampoline() {
+        let tmp = TempDir::new().unwrap();
+        let fake_py_dir = tmp
+            .path()
+            .join("share")
+            .join("uv")
+            .join("tools")
+            .join("demo")
+            .join("bin");
+        std::fs::create_dir_all(&fake_py_dir).unwrap();
+        let fake_py = fake_py_dir.join("python");
+        std::fs::write(&fake_py, "").unwrap();
+
+        // Direct shebang containing `/share/` must NOT be mistaken for `/sh`
+        let direct_script = tmp.path().join("direct_cli");
+        std::fs::write(
+            &direct_script,
+            format!("#!{}\nimport sys\n", fake_py.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            detect_python_for_script(&direct_script),
+            fake_py.to_string_lossy()
+        );
+
+        // `#!/bin/sh` + `'''exec' "/path/to/python" "$0" "$@"` trampoline
+        let tramp_script = tmp.path().join("tramp_cli");
+        std::fs::write(
+            &tramp_script,
+            format!(
+                "#!/bin/sh\n'''exec' \"{}\" \"$0\" \"$@\"\n' '''\n",
+                fake_py.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            detect_python_for_script(&tramp_script),
+            fake_py.to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn detects_the_interpreter_after_env() {
+        let tmp = TempDir::new().unwrap();
+        let script = tmp.path().join("cli");
+        for (shebang, python) in [
+            ("#!/usr/bin/env python3.14", "python3.14"),
+            // Failed before the fix: `-S` was the interpreter
+            ("#!/usr/bin/env -S python3 -u", "python3"),
+            ("#!/usr/bin/env -S A=1 /opt/pypy3 -u", "/opt/pypy3"),
+            ("#!/usr/bin/env -S uv run --script", "python3"),
+        ] {
+            std::fs::write(&script, format!("{shebang}\n")).unwrap();
+            assert_eq!(detect_python_for_script(&script), python, "{shebang}");
+        }
+        // The one next to the script if `env` starts another program
+        std::fs::write(tmp.path().join("python"), "").unwrap();
+        let sibling = tmp.path().join("python");
+        assert_eq!(detect_python_for_script(&script), sibling.to_string_lossy());
+    }
 }
