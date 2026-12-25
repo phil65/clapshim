@@ -372,12 +372,19 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
         }
         Commands::List { bin_dir, verbose } => {
             let dir = resolve_bin_dir(bin_dir.as_deref());
-            let items = wrap::list_wrapped(&dir)?;
+            let items = wrap::wrapped_manifests(&dir)?;
             if items.is_empty() {
                 println!("No wrapped commands found for {}", dir.display());
                 return Ok(ExitCode::SUCCESS);
             }
-            for (_, manifest) in items {
+            for (name, _, manifest) in items {
+                let manifest = match manifest {
+                    Ok(manifest) => manifest,
+                    Err(err) => {
+                        println!("{name:<20} {:<10} unreadable ({err})", "-");
+                        continue;
+                    }
+                };
                 let (direct, passthrough) = count_dispatch_modes(&manifest.command);
                 let status = if manifest.is_stale() {
                     "stale"

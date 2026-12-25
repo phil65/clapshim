@@ -63,6 +63,30 @@ cat "$dir/export" > "$out" || { echo "export failed" >&2; exit 1; }
         script
     }
 
+    fn clapshim(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_clapshim"))
+            .args(args)
+            .args(["--bin-dir", self.bin().to_str().unwrap()])
+            // no `uv` and `python3`, which the fallbacks would use
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.clapshim(args);
+        let text = output(&out);
+        assert!(out.status.success(), "{args:?}: {text}");
+        text
+    }
+
+    fn fails(&self, args: &[&str]) -> String {
+        let out = self.clapshim(args);
+        let text = output(&out);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {text}");
+        text
+    }
+
     fn manifest_path(&self, name: &str) -> PathBuf {
         self.path().join(format!("share/clapshim/{name}.json"))
     }
@@ -131,4 +155,66 @@ fn a_relative_bin_dir_works_from_everywhere() {
     assert_eq!(env.call("tool"), "one");
     let script = env.manifest("tool").original_script.unwrap();
     assert!(Path::new(&script).is_absolute(), "{script}");
+}
+
+#[test]
+fn a_failed_export_keeps_the_manifest() {
+    // Failed before the fix: the exporter wrote to the manifest in use. After an export that isn't
+    // valid (`"default": Infinity`), the command was unusable, and no command mentioned it.
+    let env = Env::new();
+    env.install("tool", "one");
+    env.ok(&["wrap", "tool"]);
+    let before = std::fs::read_to_string(env.manifest_path("tool")).unwrap();
+    for broken in ["", "{\"default\": Infinity}"] {
+        env.export(broken);
+        env.fails(&["refresh", "tool"]);
+        let after = std::fs::read_to_string(env.manifest_path("tool")).unwrap();
+        assert_eq!(after, before);
+        assert_eq!(env.call("tool"), "one");
+    }
+    let share = env.manifest_path("tool").parent().unwrap().to_path_buf();
+    assert_eq!(std::fs::read_dir(share).unwrap().count(), 1);
+
+    // A first `wrap` leaves nothing behind
+    env.install("other", "two");
+    env.fails(&["wrap", "other"]);
+    assert!(!env.manifest_path("other").exists());
+    assert_eq!(env.call("other"), "two");
+}
+
+#[test]
+fn unreadable_manifests_are_reported() {
+    // Failed before the fix: `list` and `doctor` skipped them.
+    let env = Env::new();
+    env.install("tool", "one");
+    env.ok(&["wrap", "tool"]);
+    std::fs::write(env.manifest_path("tool"), "").unwrap();
+    assert!(
+        env.ok(&["list"])
+            .contains("tool                 -          unreadable")
+    );
+    let doctor = env.fails(&["doctor"]);
+    assert!(doctor.contains("run `clapshim refresh tool"), "{doctor}");
+    env.ok(&["refresh", "tool"]);
+    env.ok(&["doctor"]);
+}
+
+#[test]
+fn refresh_keeps_an_unchanged_link() {
+    use std::os::unix::fs::MetadataExt;
+
+    let env = Env::new();
+    let link = env.install("tool", "one");
+    env.ok(&["wrap", "tool"]);
+    let inode = || std::fs::symlink_metadata(&link).unwrap().ino();
+    let before = inode();
+    // While this second name exists, a new link can't get the same inode number
+    std::fs::hard_link(&link, link.with_extension("kept")).unwrap();
+    env.ok(&["refresh", "tool"]);
+    assert_eq!(inode(), before);
+    // A link to another clapshim is replaced
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("/old/clapshim", &link).unwrap();
+    env.ok(&["refresh", "tool"]);
+    assert_eq!(env.call("tool"), "one");
 }

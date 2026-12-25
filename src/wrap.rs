@@ -320,12 +320,20 @@ pub fn wrap_command(opts: WrapOptions<'_>) -> Result<(PathBuf, Manifest)> {
     } else {
         &target_path
     };
+    if !source_script.exists() {
+        return Err(Error::Message(format!(
+            "command script not found at {}",
+            source_script.display()
+        )));
+    }
     let python = opts
         .python
         .map(ToString::to_string)
         .unwrap_or_else(|| detect_python_for_script(source_script));
 
     let manifest_path = manifest_path_for(&bin_dir, opts.cmd_name);
+    // Calls of the command read the manifest at any time, and a failed export must not destroy it
+    let new_manifest = TempFile::next_to(&manifest_path);
     let mut manifest = export_manifest_via_python(
         &python,
         opts.cmd_name,
@@ -333,7 +341,7 @@ pub fn wrap_command(opts: WrapOptions<'_>) -> Result<(PathBuf, Manifest)> {
         opts.allow_direct,
         opts.from_help,
         Some(source_script),
-        &manifest_path,
+        &new_manifest.0,
     )?;
     // Record backup script path so `--from-help` / opaque scripts can still exec via passthrough.
     manifest.original_script = Some(backup_path.to_string_lossy().into_owned());
@@ -342,22 +350,13 @@ pub fn wrap_command(opts: WrapOptions<'_>) -> Result<(PathBuf, Manifest)> {
         no_direct: !opts.allow_direct,
         from_help: opts.from_help,
     });
-    std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+    std::fs::write(&new_manifest.0, serde_json::to_string_pretty(&manifest)?)?;
+    std::fs::rename(&new_manifest.0, &manifest_path)?;
 
     if !already_wrapped {
-        if !target_path.exists() {
-            return Err(Error::Message(format!(
-                "command script not found at {}",
-                target_path.display()
-            )));
-        }
         std::fs::rename(&target_path, &backup_path)?;
-    } else if target_path.exists() || target_path.symlink_metadata().is_ok() {
-        std::fs::remove_file(&target_path)?;
     }
-
-    let current_exe = std::env::current_exe()?;
-    install_shim_link(&current_exe, &target_path)?;
+    install_shim_link(&std::env::current_exe()?, &target_path)?;
 
     Ok((manifest_path, manifest))
 }
@@ -386,16 +385,44 @@ pub fn refresh_command(
     })
 }
 
+/// Make `target_path` the shim. An existing one is replaced in one step, and only if it's another.
 fn install_shim_link(shim_exe: &Path, target_path: &Path) -> Result<()> {
+    if is_same_shim(shim_exe, target_path) {
+        return Ok(());
+    }
+    let new_link = TempFile::next_to(target_path);
     #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(shim_exe, target_path)?;
-    }
+    std::os::unix::fs::symlink(shim_exe, &new_link.0)?;
     #[cfg(not(unix))]
-    {
-        std::fs::copy(shim_exe, target_path)?;
-    }
+    std::fs::copy(shim_exe, &new_link.0)?;
+    std::fs::rename(&new_link.0, target_path)?;
     Ok(())
+}
+
+fn is_same_shim(shim_exe: &Path, target_path: &Path) -> bool {
+    let (Ok(exe), Ok(target)) = (shim_exe.canonicalize(), target_path.canonicalize()) else {
+        return false;
+    };
+    // Without links it's a copy. The one that is running can't be replaced.
+    let is_copy =
+        || std::fs::read(&target).is_ok_and(|a| std::fs::read(&exe).is_ok_and(|b| a == b));
+    exe == target || cfg!(not(unix)) && is_copy()
+}
+
+/// A new version of a file, in the same folder. It's removed unless it was renamed.
+struct TempFile(PathBuf);
+
+impl TempFile {
+    fn next_to(path: &Path) -> Self {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        Self(path.with_file_name(format!(".{name}.{}.clapshim-tmp", std::process::id())))
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Restore the original Python CLI script and remove the `clapshim` manifest.
@@ -518,12 +545,29 @@ fn shell_quote(path: &str) -> String {
     }
 }
 
+fn refresh_hint(name: &str, bin_dir: &Path) -> String {
+    let bin_dir = shell_quote(&bin_dir.to_string_lossy());
+    format!("clapshim refresh {name} --bin-dir {bin_dir}")
+}
+
 /// Check health of every wrapped command in `bin_dir` (symlink, backup, Python interpreter, freshness).
 pub fn doctor(bin_dir: &Path) -> Result<Vec<DoctorEntry>> {
-    let items = list_wrapped(bin_dir)?;
+    let items = wrapped_manifests(bin_dir)?;
     let mut reports = Vec::with_capacity(items.len());
-    for (_, manifest) in items {
+    for (name, path, manifest) in items {
         let mut issues = Vec::new();
+        let manifest = match manifest {
+            Ok(manifest) => manifest,
+            Err(err) => {
+                issues.push(format!(
+                    "can't read {}: {err}; run `{}`",
+                    path.display(),
+                    refresh_hint(&name, bin_dir)
+                ));
+                reports.push(DoctorEntry { name, issues });
+                continue;
+            }
+        };
         let cmd_path = bin_dir.join(&manifest.name);
         if cmd_path.symlink_metadata().is_err() {
             issues.push(format!("missing shim binary at {}", cmd_path.display()));
@@ -538,9 +582,8 @@ pub fn doctor(bin_dir: &Path) -> Result<Vec<DoctorEntry>> {
         }
         if manifest.is_stale() {
             issues.push(format!(
-                "manifest is stale (watched Python file changed); run `clapshim refresh {} --bin-dir {}`",
-                manifest.name,
-                shell_quote(&bin_dir.to_string_lossy()),
+                "manifest is stale (watched Python file changed); run `{}`",
+                refresh_hint(&manifest.name, bin_dir)
             ));
         }
         reports.push(DoctorEntry {
@@ -601,6 +644,17 @@ mod tests {
 
 /// List all wrapped commands whose manifests exist under `<bin_dir>/../share/clapshim/`.
 pub fn list_wrapped(bin_dir: &Path) -> Result<Vec<(PathBuf, Manifest)>> {
+    let mut items: Vec<_> = wrapped_manifests(bin_dir)?
+        .into_iter()
+        .filter_map(|(_, path, manifest)| Some((path, manifest.ok()?)))
+        .collect();
+    items.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+    Ok(items)
+}
+
+/// The commands with a manifest under `<bin_dir>/../share/clapshim/`: name, path and content,
+/// also if the file can't be read as a manifest.
+pub fn wrapped_manifests(bin_dir: &Path) -> Result<Vec<(String, PathBuf, Result<Manifest>)>> {
     let share_dir = bin_dir
         .parent()
         .unwrap_or(bin_dir)
@@ -611,15 +665,14 @@ pub fn list_wrapped(bin_dir: &Path) -> Result<Vec<(PathBuf, Manifest)>> {
         return Ok(items);
     }
     for entry in std::fs::read_dir(&share_dir)? {
-        let entry = entry?;
-        let path = entry.path();
+        let path = entry?.path();
         if path.extension().and_then(|e| e.to_str()) == Some("json")
-            && let Ok(manifest) = Manifest::load(&path)
+            && let Some(name) = path.file_stem().and_then(|n| n.to_str())
         {
-            items.push((path, manifest));
+            items.push((name.to_string(), path.clone(), Manifest::load(&path)));
         }
     }
-    items.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+    items.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(items)
 }
 
