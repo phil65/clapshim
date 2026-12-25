@@ -36,6 +36,14 @@ pub fn has_shared_params(spec: &CommandSpec) -> bool {
     !spec.params.iter().all(|p| seen.insert(p.name.as_str()))
 }
 
+/// Whether an option of `spec` got its value from an environment variable.
+pub fn has_env_values(spec: &CommandSpec, matches: &ArgMatches) -> bool {
+    let from_env = Some(ValueSource::EnvVariable);
+    arg_ids(spec)
+        .iter()
+        .any(|id| matches.value_source(id) == from_env)
+}
+
 /// Shared modern CLI color palette (matches `uv` / `cargo` style).
 pub fn clap_styles() -> Styles {
     Styles::styled()
@@ -189,7 +197,7 @@ fn build_args(param: &ParamSpec, id: &str) -> Vec<Arg> {
         return out;
     }
 
-    let mut arg = Arg::new(id.to_string());
+    let mut arg = Arg::new(id.to_string()).hide_env_values(true);
     if !is_positional {
         arg = apply_opt_flags(arg, &param.opts);
     }

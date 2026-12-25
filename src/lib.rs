@@ -253,6 +253,8 @@ pub fn dispatch_manifest_with_dir(
 
     let force_passthrough = std::env::var_os("CLAPSHIM_PASSTHROUGH").is_some();
     let (leaf_spec, leaf_matches) = builder::resolve_matched(&manifest.command, &matches);
+    // Variables are for the program to read; its environment has them anyway
+    let force_passthrough = force_passthrough || builder::has_env_values(leaf_spec, leaf_matches);
 
     // Options sharing one parameter (Click feature switches) only pass through; older
     // clinspector versions marked such commands direct.
