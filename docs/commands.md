@@ -51,6 +51,9 @@ to change or add them (`--python` not with `--all`).
 | powershell | `~/.config/powershell/COMMAND.ps1` |
 | elvish | `~/.config/elvish/lib/COMMAND.elv` |
 
+Commands, options and values with spaces or characters such as `$` are left out where the shell would read them as
+more than a word.
+
 ## Other options
 
 | Option | |

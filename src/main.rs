@@ -523,6 +523,7 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
             bin_dir,
         } => {
             let manifest = load_target_manifest(&target, bin_dir.as_deref())?;
+            clapshim::escape::check_name(&manifest)?;
             if install {
                 let path = wrap::install_completions(&manifest, shell, dynamic)?;
                 out!(
@@ -535,7 +536,7 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
                     wrap::dynamic_completion_snippet(&manifest.name, shell).as_bytes(),
                 );
             } else {
-                wrap::print_completions(&manifest, shell);
+                wrap::print_completions(&manifest, shell)?;
             }
             Ok(ExitCode::SUCCESS)
         }

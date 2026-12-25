@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use clap_complete::Shell;
 
-use crate::builder;
+use crate::escape;
 use crate::manifest::{Error, Manifest, Result, WrapRecord, manifest_path_for};
 use crate::shebang::{self, Python};
 
@@ -630,13 +630,15 @@ pub fn unwrap_command(cmd_name: &str, bin_dir: Option<&Path>) -> Result<PathBuf>
 }
 
 /// Generate shell completions directly from a wrapped command's manifest.
-pub fn print_completions(manifest: &Manifest, shell: Shell) {
-    let mut cmd = builder::build_command(manifest);
+pub fn print_completions(manifest: &Manifest, shell: Shell) -> Result<()> {
+    escape::check_name(manifest)?;
+    let mut cmd = escape::command_for_shell(manifest, &shell.to_string());
     let bin_name = manifest.name.clone();
     // `generate` panics if it can't write
     let mut script = Vec::new();
     clap_complete::generate(shell, &mut cmd, bin_name, &mut script);
     crate::print_bytes(&script);
+    Ok(())
 }
 
 /// Return a 1-line dynamic completion registration snippet (`CompleteEnv`) for `shell`.
@@ -657,6 +659,7 @@ pub fn dynamic_completion_snippet(cmd_name: &str, shell: Shell) -> String {
 
 /// Install shell completion script (static or dynamic) into the standard user completion directory.
 pub fn install_completions(manifest: &Manifest, shell: Shell, dynamic: bool) -> Result<PathBuf> {
+    escape::check_name(manifest)?; // it's also the file name
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
@@ -708,7 +711,7 @@ pub fn install_completions(manifest: &Manifest, shell: Shell, dynamic: bool) -> 
         std::fs::write(&target, snippet)?;
     } else {
         let mut buf = Vec::new();
-        let mut cmd = builder::build_command(manifest);
+        let mut cmd = escape::command_for_shell(manifest, &shell.to_string());
         let bin_name = manifest.name.clone();
         clap_complete::generate(shell, &mut cmd, bin_name, &mut buf);
         std::fs::write(&target, buf)?;
