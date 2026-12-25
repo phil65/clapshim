@@ -253,8 +253,14 @@ fn print_command_dispatch(spec: &CommandSpec, prefix: &str) {
 
 fn main() -> ExitCode {
     // Multicall check: if invoked via a symlink whose basename isn't `clapshim`, act as that CLI!
-    let is_refresh = std::env::var_os(clapshim::REFRESHING_VAR).is_some()
-        && std::env::args_os().nth(1) == Some(clapshim::REFRESH_MARKER.into());
+    let marker = std::env::args_os()
+        .nth(1)
+        .filter(|_| std::env::var_os(clapshim::REFRESHING_VAR).is_some());
+    if marker.as_deref() == Some(clapshim::DETACH_MARKER.as_ref()) {
+        clapshim::start_detached_refresh(std::env::args_os().skip(2));
+        return ExitCode::SUCCESS;
+    }
+    let is_refresh = marker.as_deref() == Some(clapshim::REFRESH_MARKER.as_ref());
     if let Some(prog) = invoked_name()
         && prog != "clapshim"
         && !is_refresh

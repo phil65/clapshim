@@ -63,6 +63,9 @@ fn detect_shell(explicit: Option<&str>) -> Shell {
 /// the wrapped command (on Windows), so the name can't tell what to do.
 pub const REFRESH_MARKER: &str = "--clapshim-background";
 
+/// First argument of the process that starts the background refresh and ends at once.
+pub const DETACH_MARKER: &str = "--clapshim-detach";
+
 /// Set in a background refresh and all its child processes, which must not start another one.
 pub const REFRESHING_VAR: &str = "CLAPSHIM_REFRESHING";
 
@@ -74,7 +77,19 @@ fn maybe_spawn_background_refresh(manifest: &Manifest, bin_dir: Option<&Path>) {
         return;
     }
     if let Some(mut cmd) = background_refresh(manifest, bin_dir) {
-        let _ = cmd.spawn();
+        // The program replaces this process and must not get a child it hasn't started: `os.wait()`
+        // would return it. So another process starts the refresh.
+        let _ = cmd.status();
+    }
+}
+
+/// Starts the background refresh with the arguments after [`DETACH_MARKER`].
+pub fn start_detached_refresh(args: impl Iterator<Item = std::ffi::OsString>) {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = ProcessCommand::new(exe)
+            .arg(REFRESH_MARKER)
+            .args(args)
+            .spawn();
     }
 }
 
@@ -84,7 +99,7 @@ fn background_refresh(manifest: &Manifest, bin_dir: Option<&Path>) -> Option<Pro
     let bin_dir = bin_dir?;
     let exe = std::env::current_exe().and_then(|exe| exe.canonicalize());
     let mut cmd = ProcessCommand::new(exe.ok()?);
-    cmd.args([REFRESH_MARKER, "refresh", &manifest.name, "--bin-dir"])
+    cmd.args([DETACH_MARKER, "refresh", &manifest.name, "--bin-dir"])
         .arg(bin_dir)
         .env(REFRESHING_VAR, "1")
         .stdin(Stdio::null())
@@ -266,9 +281,6 @@ mod tests {
         assert!(background_refresh(&manifest, None).is_none());
         let cmd = background_refresh(&manifest, Some(Path::new("bin"))).unwrap();
         let args: Vec<_> = cmd.get_args().collect();
-        assert_eq!(
-            args,
-            [REFRESH_MARKER, "refresh", "demo", "--bin-dir", "bin"]
-        );
+        assert_eq!(args, [DETACH_MARKER, "refresh", "demo", "--bin-dir", "bin"]);
     }
 }

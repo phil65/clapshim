@@ -135,3 +135,35 @@ fn a_background_refresh_runs_the_exporter_once() {
         assert_eq!(calls[1], "call x");
     }
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn the_program_is_not_the_parent_of_a_background_refresh() {
+    // Failed before the fix: `os.wait()` in the program returned the refresh.
+    if !Path::new("/proc/thread-self/children").exists() {
+        return; // an option of the kernel
+    }
+    let dir = TempDir::new().unwrap();
+    let shim = wrap(dir.path(), "venv");
+    let venv = dir.path().join("venv");
+    std::fs::write(venv.join("bin/.demo.clapshim-orig"), "").unwrap();
+    let plain = venv.join("python.txt");
+    let script = "#!/bin/sh\n[ \"$1\" = \"-m\" ] && { sleep 1; exit 1; }\n\
+                  cat /proc/$$/task/$$/children\n";
+    std::fs::write(&plain, script).unwrap();
+    std::fs::remove_file(venv.join("bin/python")).unwrap();
+    copy_executable(&plain, &venv.join("bin/python"));
+    let path = venv.join("share/clapshim/demo.json");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_str(&text).unwrap();
+    manifest["watched_files"] = json!([{"path": "/missing", "mtime_ns": 1}]);
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    let out = Command::new(&shim)
+        .env("PATH", "/usr/bin:/bin")
+        .env("CLAPSHIM_AUTO_REFRESH", "1")
+        .output()
+        .unwrap();
+    // `cat` is the only child
+    let children = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(children.split_whitespace().count(), 1, "{children}");
+}
