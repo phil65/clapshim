@@ -112,6 +112,10 @@ fn python_json(args: &[&str]) -> String {
     format!("[{}]", items.join(", "))
 }
 
+fn passthrough(params: Value) -> Value {
+    json!({"name": "demo", "dispatch": {"mode": "passthrough"}, "params": params})
+}
+
 /// A group without own callback, like the exporter writes it.
 fn group(params: Value, subcommands: Value) -> Value {
     json!({"name": "demo", "params": params, "subcommands": subcommands})
@@ -146,4 +150,23 @@ fn a_help_command_of_the_program_replaces_the_one_of_clap() {
     assert_eq!(help.matches("\n  help ").count(), 1, "{help}");
     let bash = demo.completions("bash");
     assert!(bash.contains("--topic"), "{bash}");
+}
+
+#[test]
+fn defaults_the_option_itself_does_not_accept_are_no_error() {
+    // Failed before the fix: clap checks defaults, so every call without the option was an error
+    // about a value nobody typed. argparse doesn't check them.
+    let demo = Program::new(passthrough(json!([
+        {"name": "mode", "opts": ["--mode"], "help": "How fast", "nargs": 1,
+         "choices": ["fast", "slow"], "default": "auto"},
+        {"name": "level", "opts": ["--level"], "nargs": 1, "type": "int",
+         "min": 1, "max": 9, "default": 0},
+        {"name": "file", "param_type_name": "argument", "required": true},
+    ])));
+    demo.assert_passed(&[&["x"], &["--mode", "fast", "x"], &["--level", "3", "x"]]);
+    demo.assert_rejected(&[&["--mode", "auto", "x"], &["--level", "0", "x"]]);
+    let help = String::from_utf8(demo.output(&["--help"], &[]).stdout).unwrap();
+    let line = "How fast [default: auto] [possible values: fast, slow]";
+    assert!(help.contains(line), "{help}");
+    assert!(help.contains("[default: 0]"), "{help}");
 }

@@ -162,10 +162,13 @@ fn build_args(param: &ParamSpec, id: &str) -> Vec<Arg> {
         arg = apply_opt_flags(arg, &param.opts);
     }
 
-    if let Some(help) = &param.help
-        && !help.is_empty()
-    {
-        arg = arg.help(help.clone());
+    let help = param.help.as_deref().unwrap_or_default();
+    let help = match unchecked_default(param) {
+        Some(def) if !def.is_empty() => format!("{help} [default: {def}]").trim_start().to_string(),
+        _ => help.to_string(),
+    };
+    if !help.is_empty() {
+        arg = arg.help(help);
     }
     if let Some(heading) = &param.help_heading
         && !heading.is_empty()
@@ -290,14 +293,50 @@ fn configure_value_arg(mut arg: Arg, param: &ParamSpec) -> Arg {
         }
     }
 
-    if let Some(def) = &param.default
-        && !param.multiple
-        && let Some(def_str) = default_display_str(def)
+    if let Some(def_str) = default_value(param)
+        && accepts(param, &def_str)
     {
         arg = arg.default_value(def_str);
     }
 
     arg
+}
+
+/// The default of a value option as clap gets and shows it.
+fn default_value(param: &ParamSpec) -> Option<String> {
+    let takes_value = !param.is_flag && !param.count && !param.multiple;
+    param
+        .default
+        .as_ref()
+        .filter(|_| takes_value)
+        .and_then(default_display_str)
+}
+
+/// A default the option itself doesn't accept (`choices=["fast"], default="auto"` in argparse,
+/// which doesn't check it). clap would report it as an error, so it's only shown in the help.
+fn unchecked_default(param: &ParamSpec) -> Option<String> {
+    default_value(param).filter(|def| !accepts(param, def))
+}
+
+/// Whether the value parser of `param` takes `value`.
+fn accepts(param: &ParamSpec, value: &str) -> bool {
+    if let Some(choices) = param.choices.as_ref().filter(|c| !c.is_empty()) {
+        return choices
+            .iter()
+            .any(|c| c == value || !param.case_sensitive && c.eq_ignore_ascii_case(value));
+    }
+    let range = NumRange::from_param(param);
+    match (param.value_type.as_deref(), range) {
+        (Some("int"), Some(range)) => range.parse_int(value).is_ok(),
+        (Some("int"), None) => value.parse::<i64>().is_ok(),
+        (Some("float"), Some(range)) => range.parse_float(value).is_ok(),
+        (Some("float"), None) => value.parse::<f64>().is_ok(),
+        (Some("bool"), _) => matches!(
+            value.to_ascii_lowercase().as_str(),
+            "true" | "t" | "yes" | "y" | "on" | "1" | "false" | "f" | "no" | "n" | "off" | "0"
+        ),
+        _ => true,
+    }
 }
 
 /// A numeric range checked like Click's `IntRange` / `FloatRange` (and Typer's `min` / `max`).
