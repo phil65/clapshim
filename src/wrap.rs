@@ -304,6 +304,14 @@ fn locate_command(cmd_name: &str, bin_dir: Option<&Path>) -> Result<(PathBuf, Pa
 
 /// Wrap an installed Python CLI `<cmd_name>` with a native `clapshim` symlink.
 pub fn wrap_command(opts: WrapOptions<'_>) -> Result<(PathBuf, Manifest)> {
+    wrap_and_check(&opts, |_| Ok(()))
+}
+
+/// [`wrap_command`]; nothing changes if `check` rejects the new manifest.
+fn wrap_and_check(
+    opts: &WrapOptions<'_>,
+    check: impl FnOnce(&Manifest) -> Result<()>,
+) -> Result<(PathBuf, Manifest)> {
     let (target_path, bin_dir) = locate_command(opts.cmd_name, opts.bin_dir)?;
 
     let backup_path = backup_path_for(&bin_dir, opts.cmd_name);
@@ -343,6 +351,7 @@ pub fn wrap_command(opts: WrapOptions<'_>) -> Result<(PathBuf, Manifest)> {
         Some(source_script),
         &new_manifest.0,
     )?;
+    check(&manifest)?;
     // Record backup script path so `--from-help` / opaque scripts can still exec via passthrough.
     manifest.original_script = Some(backup_path.to_string_lossy().into_owned());
     manifest.wrap_options = Some(WrapRecord {
@@ -362,7 +371,8 @@ pub fn wrap_command(opts: WrapOptions<'_>) -> Result<(PathBuf, Manifest)> {
 }
 
 /// Re-export the manifest of a wrapped command with the options it was wrapped with; the
-/// `no_direct` / `from_help` flags given here are added to them.
+/// `no_direct` / `from_help` flags given here are added to them. A manifest made from the
+/// application isn't replaced with one made from the `--help` output, unless `from_help` is set.
 pub fn refresh_command(
     cmd_name: &str,
     bin_dir: Option<&Path>,
@@ -371,10 +381,12 @@ pub fn refresh_command(
     from_help: bool,
 ) -> Result<(PathBuf, Manifest)> {
     let (_, dir) = locate_command(cmd_name, bin_dir)?;
-    let recorded = Manifest::load(&manifest_path_for(&dir, cmd_name))
-        .map(|m| m.recorded_wrap_options())
+    let old = Manifest::load(&manifest_path_for(&dir, cmd_name)).ok();
+    let recorded = old
+        .as_ref()
+        .map(Manifest::recorded_wrap_options)
         .unwrap_or_default();
-    wrap_command(WrapOptions {
+    let options = WrapOptions {
         cmd_name,
         bin_dir: Some(&dir),
         python,
@@ -382,6 +394,17 @@ pub fn refresh_command(
         allow_direct: !(no_direct || recorded.no_direct),
         from_help: from_help || recorded.from_help,
         force: true,
+    };
+    // Without the application, there's only the `--help` output, or even just a traceback
+    let has_app = old.is_some_and(|old| !old.is_from_help());
+    wrap_and_check(&options, |new| {
+        if has_app && new.is_from_help() && !options.from_help {
+            return Err(Error::Message(format!(
+                "can't load the application of '{cmd_name}', so its manifest stays as it is \
+                 (`clapshim refresh {cmd_name} --from-help` reads the `--help` output instead)"
+            )));
+        }
+        Ok(())
     })
 }
 

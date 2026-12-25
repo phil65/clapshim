@@ -218,3 +218,36 @@ fn refresh_keeps_an_unchanged_link() {
     env.ok(&["refresh", "tool"]);
     assert_eq!(env.call("tool"), "one");
 }
+
+const FROM_HELP: &str = r#"{"mode":"passthrough","reason":"parsed from --help"}"#;
+
+#[test]
+fn refresh_does_not_replace_the_application_with_its_help() {
+    // Failed before the fix: while a source file had a syntax error, a (background) refresh made a
+    // manifest from the traceback. It had no subcommands and no watched files, so it stayed.
+    let env = Env::new();
+    env.install("tool", "one");
+    env.ok(&["wrap", "tool"]);
+    env.export(&manifest("Traceback", FROM_HELP));
+    let error = env.fails(&["refresh", "tool"]);
+    assert!(
+        error.contains("can't load the application of 'tool'"),
+        "{error}"
+    );
+    assert_eq!(env.manifest("tool").command.description, "object");
+
+    // On request, and from then on
+    env.ok(&["refresh", "tool", "--from-help"]);
+    env.export(&manifest("help", FROM_HELP));
+    env.ok(&["refresh", "tool"]);
+    assert_eq!(env.manifest("tool").command.description, "help");
+
+    // `wrap` has always made such manifests, and they can be refreshed
+    env.install("other", "two");
+    env.ok(&["wrap", "other"]);
+    env.export(&manifest("new help", FROM_HELP));
+    env.ok(&["refresh", "other"]);
+    env.export(&manifest("object", "{}"));
+    env.ok(&["refresh", "other"]);
+    assert_eq!(env.manifest("other").command.description, "object");
+}

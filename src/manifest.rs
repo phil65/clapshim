@@ -216,6 +216,14 @@ impl Manifest {
         }
     }
 
+    /// Whether it was made from the `--help` output instead of the application itself.
+    pub fn is_from_help(&self) -> bool {
+        let DispatchSpec::Passthrough { reason } = &self.command.dispatch else {
+            return false;
+        };
+        reason.as_deref() == Some("parsed from --help")
+    }
+
     /// Returns `true` if any watched Python source file has changed since export.
     pub fn is_stale(&self) -> bool {
         for wf in &self.watched_files {
