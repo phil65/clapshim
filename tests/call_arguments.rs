@@ -116,6 +116,14 @@ fn passthrough(params: Value) -> Value {
     json!({"name": "demo", "dispatch": {"mode": "passthrough"}, "params": params})
 }
 
+fn direct(params: Value) -> Value {
+    json!({
+        "name": "demo",
+        "dispatch": {"mode": "direct", "module": "prog_mod", "qualname": "direct"},
+        "params": params,
+    })
+}
+
 /// A group without own callback, like the exporter writes it.
 fn group(params: Value, subcommands: Value) -> Value {
     json!({"name": "demo", "params": params, "subcommands": subcommands})
@@ -220,4 +228,133 @@ fn programs_can_be_called_without_a_subcommand() {
     demo.assert_rejected(&[&["typo"], &["sub", "typo"], &["--dir"], &["--typo"]]);
     assert_eq!(demo.call(&["--help"]), "help");
     assert_eq!(demo.call(&["sub", "--help"]), "help");
+}
+
+#[test]
+fn options_are_read_like_the_frameworks_do() {
+    // Failed before the fix: each of these calls was an error of clap.
+    let params = json!([
+        {"name": "num", "opts": ["--num"], "nargs": 1, "type": "int", "default": 0},
+        {"name": "limit", "opts": ["--limit"], "nargs": 1, "type": "float"},
+        {"name": "name", "opts": ["-n", "--name"], "nargs": 1},
+        {"name": "pair", "opts": ["--pair"], "nargs": 2, "type": "int"},
+        {"name": "many", "opts": ["--many"], "nargs": "+", "type": "int"},
+        {"name": "tag", "opts": ["--tag"], "nargs": 1, "multiple": true},
+        {"name": "verbose", "opts": ["-v", "--verbose"], "is_flag": true},
+        {"name": "count", "opts": ["-c"], "is_flag": true, "count": true},
+        {"name": "word", "param_type_name": "argument", "nargs": "?"},
+    ]);
+    let calls: &[&[&str]] = &[
+        // the last one wins
+        &["--name", "a", "--name=b"],
+        &["-v", "--verbose"],
+        &["-vv"],
+        // values that look like options
+        &["--num", "-5"],
+        &["--name", "-x"],
+        &["-n", "--verbose"],
+        &["--name", "--"],
+        &["--pair", "1", "-2"],
+        &["--many", "1", "-2"],
+        &["-5"],
+        // argparse takes the beginning of a name
+        &["--verb"],
+        &["--na", "x"],
+        &["--na=x"],
+        // numbers of Python
+        &["--num", "99999999999999999999"],
+        &["--num=1_000"],
+        &["--pair", "1", "1_0"],
+        &["--limit", "1_000.5"],
+        &["--limit", " 1_0"],
+    ];
+    for command in [passthrough(params.clone()), direct(params)] {
+        let demo = Program::new(command);
+        demo.assert_passed(calls);
+        // still found by clap
+        demo.assert_rejected(&[
+            &["--typo"],
+            &["-x"],
+            &["--name"],
+            &["--num", "abc"],
+            &["--num", "_1"],
+            &["--num", "1__0"],
+            &["--num", "1.5"],
+            &["--limit", "abc"],
+            &["--pair", "1"],
+            &["one", "two"],
+        ]);
+        assert_eq!(demo.call(&["--name", "x", "--help"]), "help");
+        assert_eq!(demo.call(&["-vh"]), "help");
+    }
+}
+
+#[test]
+fn plain_calls_are_still_dispatched_directly() {
+    let demo = Program::new(direct(json!([
+        {"name": "num", "opts": ["--num"], "nargs": 1, "type": "int", "default": 0},
+        {"name": "limit", "opts": ["-l", "--limit"], "nargs": 1, "type": "float", "default": 1.5},
+        {"name": "tag", "opts": ["--tag"], "nargs": 1, "multiple": true, "default": []},
+        {"name": "count", "opts": ["-c"], "is_flag": true, "count": true, "default": 0},
+        {"name": "files", "param_type_name": "argument", "nargs": -1, "required": true},
+        {"name": "target", "param_type_name": "argument", "nargs": 1, "required": true},
+    ])));
+    let args = [
+        "--num", "7", "-l2.5", "--tag", "a", "--tag=b", "-cc", "x", "y", "z",
+    ];
+    let kwargs = r#"direct {"count": 2, "files": ["x", "y"], "limit": 2.5, "num": 7, "tag": ["a", "b"], "target": "z"}"#;
+    assert_eq!(demo.call(&args), kwargs);
+}
+
+#[test]
+fn numbers_json_does_not_have_reach_the_program() {
+    // Failed before the fix: the command ran with the default value instead.
+    let demo = Program::new(direct(json!([
+        {"name": "limit", "opts": ["--limit"], "nargs": 1, "type": "float", "default": 1.5},
+        {"name": "rest", "param_type_name": "argument", "nargs": -1, "type": "float"},
+    ])));
+    demo.assert_passed(&[
+        &["--limit", "inf"],
+        &["--limit=-inf"],
+        &["--limit", "nan"],
+        &["1", "inf"],
+    ]);
+}
+
+#[test]
+fn arguments_on_both_sides_of_an_option_are_kept() {
+    // Failed before the fix: clap reported that `files` "cannot be used multiple times".
+    let jobs = json!({"name": "jobs", "opts": ["-j"], "nargs": 1, "type": "int", "default": 1});
+    let files = json!({"name": "files", "param_type_name": "argument", "nargs": -1});
+    let target = json!({"name": "target", "param_type_name": "argument", "required": true});
+    let call = ["a", "-j", "2", "b"];
+    let demo = Program::new(direct(json!([jobs, files])));
+    demo.assert_passed(&[&call]);
+    assert_eq!(
+        demo.call(&["a", "b", "-j", "2"]),
+        r#"direct {"files": ["a", "b"], "jobs": 2}"#
+    );
+    // Failed before the fix: `target` was `a`
+    demo_with_target(&jobs, &files, &target).assert_passed(&[&call]);
+    // Two single arguments can be on both sides
+    let single = json!({"name": "source", "param_type_name": "argument", "required": true});
+    assert_eq!(
+        demo_with_target(&jobs, &single, &target).call(&call),
+        r#"direct {"jobs": 2, "source": "a", "target": "b"}"#
+    );
+}
+
+fn demo_with_target(jobs: &Value, first: &Value, target: &Value) -> Program {
+    Program::new(direct(json!([jobs, first, target])))
+}
+
+#[test]
+fn arguments_clap_would_assign_differently_reach_the_program() {
+    // Failed before the fix: argparse leaves out the optional argument, and gives the first of
+    // several lists only what the others don't need; clap reported a missing argument.
+    let arg = |name: &str, nargs: Value, required: bool| json!({"name": name, "param_type_name": "argument", "nargs": nargs, "required": required});
+    let optional_first = [arg("mode", json!("?"), false), arg("file", json!(1), true)];
+    Program::new(passthrough(json!(optional_first))).assert_passed(&[&["x"], &["x", "y"]]);
+    let lists = [arg("src", json!("+"), true), arg("dst", json!("+"), true)];
+    Program::new(passthrough(json!(lists))).assert_passed(&[&["x", "y"]]);
 }

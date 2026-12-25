@@ -7,7 +7,7 @@
 
 use std::ops::ControlFlow;
 
-use crate::manifest::{CommandSpec, ParamSpec};
+use crate::manifest::{CommandSpec, Nargs, ParamSpec};
 
 /// `Break(Some(reason))`: the program has to parse the call. `Break(None)`: it's one for `clap`,
 /// which prints the help or an error.
@@ -26,7 +26,9 @@ pub fn passthrough_reason(root: &CommandSpec, args: &[String]) -> Option<String>
         args,
         next: 0,
         command: root,
+        given: Vec::new(),
         words: 0,
+        options_after_words: false,
     };
     match scan.run() {
         ControlFlow::Break(reason) => reason,
@@ -40,8 +42,12 @@ struct Scan<'a> {
     next: usize,
     /// The command found so far.
     command: &'a CommandSpec,
+    /// The options found so far, of all commands.
+    given: Vec<&'a ParamSpec>,
     /// Number of positional arguments of `command` found so far.
     words: usize,
+    /// Whether an option followed a positional argument of `command`.
+    options_after_words: bool,
 }
 
 impl<'a> Scan<'a> {
@@ -50,15 +56,20 @@ impl<'a> Scan<'a> {
         while let Some(token) = args.get(self.next) {
             self.next += 1;
             if token == "--" {
+                if !self.command.subcommands.is_empty() && self.next < args.len() {
+                    return for_python("`--` before the subcommand");
+                }
                 while let Some(word) = args.get(self.next) {
                     self.next += 1;
                     self.word(word)?;
                 }
             } else if is_option(token) {
+                self.options_after_words |= self.words > 0;
                 self.option(token)?;
             } else if let Some(sub) = self.command.subcommands.get(token) {
                 self.command = sub;
                 self.words = 0;
+                self.options_after_words = false;
             } else {
                 self.word(token)?;
             }
@@ -70,16 +81,20 @@ impl<'a> Scan<'a> {
         if !token.starts_with("--") {
             return self.short_options(token);
         }
-        let (name, value) = (
-            token.split('=').next().unwrap_or(token),
-            token.contains('='),
-        );
+        let (name, value) = match token.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (token, None),
+        };
         if let Some(param) = find_option(self.command, name) {
             self.found(param)?;
-            if !value && !is_flag(param) {
-                return self.skip_value();
-            }
-            return GO_ON;
+            return match value {
+                _ if is_flag(param) => GO_ON,
+                Some(value) => check_number(param, value),
+                None => self.values(param),
+            };
+        }
+        if name != "--help" && is_abbreviation(self.command, name) {
+            return for_python(format!("'{name}' is the beginning of an option"));
         }
         FOR_CLAP
     }
@@ -90,15 +105,17 @@ impl<'a> Scan<'a> {
         chars.next();
         while let Some(ch) = chars.next() {
             let Some(param) = find_option(self.command, &format!("-{ch}")) else {
+                if is_negative_number(token) {
+                    return for_python(format!("'{token}' can be a number"));
+                }
                 return FOR_CLAP; // `-h`, or unknown
             };
             self.found(param)?;
             if !is_flag(param) {
                 let value = chars.as_str();
-                return if value.is_empty() {
-                    self.skip_value()
-                } else {
-                    GO_ON
+                return match value {
+                    "" => self.values(param),
+                    value => check_number(param, value),
                 };
             }
         }
@@ -110,25 +127,52 @@ impl<'a> Scan<'a> {
         if param.is_eager || is_version(param) {
             return for_python(format!("option '{}' comes before the others", param.name));
         }
+        let repeated = self.given.iter().any(|given| std::ptr::eq(*given, param));
+        if repeated && !param.multiple && !param.count {
+            return for_python(format!("option '{}' is given twice", param.name));
+        }
+        self.given.push(param);
         GO_ON
     }
 
-    /// The value of an option can look like anything, a command for example.
-    fn skip_value(&mut self) -> Step {
-        self.next += 1;
-        if self.next > self.args.len() {
-            FOR_CLAP
-        } else {
-            GO_ON
+    /// Takes the values that follow the option `param`.
+    fn values(&mut self, param: &ParamSpec) -> Step {
+        let (min, max) = value_range(param);
+        if max == 0 {
+            // an argparse action of the program without values
+            return for_python(format!("the program itself handles '{}'", param.name));
         }
+        let args = self.args;
+        let mut count = 0;
+        while let Some(value) = args.get(self.next).filter(|_| count < max) {
+            if is_option(value) {
+                if count < min || is_negative_number(value) {
+                    return for_python(format!("'{value}' can be a value of '{}'", param.name));
+                }
+                break;
+            }
+            check_number(param, value)?;
+            self.next += 1;
+            count += 1;
+        }
+        if count < min { FOR_CLAP } else { GO_ON }
     }
 
     /// A positional argument.
-    fn word(&mut self, _word: &str) -> Step {
+    fn word(&mut self, word: &str) -> Step {
         self.words += 1;
         let params: Vec<&ParamSpec> = positionals(self.command).collect();
         if params.is_empty() {
             return FOR_CLAP; // an unknown command or an argument too many
+        }
+        if self.options_after_words && params.iter().any(|p| value_range(p) != (1, 1)) {
+            return for_python("arguments on both sides of an option");
+        }
+        if is_order_ambiguous(&params) {
+            return for_python("clap would assign the arguments in another way");
+        }
+        for param in params {
+            check_number(param, word)?;
         }
         GO_ON
     }
@@ -173,4 +217,73 @@ fn is_flag(param: &ParamSpec) -> bool {
 /// `--version` of argparse isn't marked as eager.
 fn is_version(param: &ParamSpec) -> bool {
     param.is_flag && param.opts.iter().any(|o| o == "--version" || o == "-V")
+}
+
+/// The smallest and the largest number of values of an option or argument.
+fn value_range(param: &ParamSpec) -> (usize, usize) {
+    match &param.nargs {
+        None => (1, 1),
+        Some(Nargs::Int(n)) => usize::try_from(*n).map_or((0, usize::MAX), |n| (n, n)),
+        Some(Nargs::Str(s)) if s == "?" => (0, 1),
+        Some(Nargs::Str(s)) if s == "+" => (1, usize::MAX),
+        Some(Nargs::Str(_)) => (0, usize::MAX),
+    }
+}
+
+/// Whether clap fills these positional arguments in another way than the frameworks. It gives
+/// each the values it can take, in order, and only leaves one for a single last argument.
+fn is_order_ambiguous(params: &[&ParamSpec]) -> bool {
+    let several = params.iter().position(|p| value_range(p).1 > 1);
+    let after = several.map_or(0, |index| params.len() - index - 1);
+    let is_last_single = params.last().is_some_and(|p| value_range(p) == (1, 1));
+    let optional = |p: &&ParamSpec| !p.required && value_range(p).1 == 1;
+    let optional = params.iter().position(optional);
+    after > 1
+        || after == 1 && !is_last_single
+        || optional.is_some_and(|index| params[index..].iter().any(|p| p.required))
+}
+
+/// argparse accepts the beginning of an option name. Click rejects it and suggests the name.
+fn is_abbreviation(command: &CommandSpec, name: &str) -> bool {
+    let known = options(command).flat_map(names).map(String::as_str);
+    name.len() > 2 && known.chain(["--help"]).any(|n| n.starts_with(name))
+}
+
+fn is_negative_number(token: &str) -> bool {
+    let digits = token.strip_prefix('-').unwrap_or_default();
+    let digits = digits.strip_prefix('.').unwrap_or(digits);
+    digits.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// Numbers that Python reads and clap rejects (`1_000`, more digits than an `i64` has), or that
+/// JSON doesn't have (`inf`, `nan`).
+fn check_number(param: &ParamSpec, value: &str) -> Step {
+    let Some(plain) = without_digit_separators(value.trim()) else {
+        return GO_ON;
+    };
+    let only_for_python = match param.value_type.as_deref() {
+        _ if param.choices.is_some() => false,
+        Some("int") => {
+            let digits = plain.strip_prefix(['+', '-']).unwrap_or(&plain);
+            let is_int = !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit());
+            is_int && value.parse::<i64>().is_err()
+        }
+        Some("float") => match value.parse::<f64>() {
+            Ok(number) => !number.is_finite(),
+            Err(_) => plain.parse::<f64>().is_ok(),
+        },
+        _ => false,
+    };
+    if only_for_python {
+        return for_python(format!("'{value}' is a number for Python"));
+    }
+    GO_ON
+}
+
+/// `1_000` as `1000`, `None` if an underscore isn't between two digits.
+fn without_digit_separators(number: &str) -> Option<String> {
+    let parts: Vec<&str> = number.split('_').collect();
+    let is_digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+    let valid = |w: &[&str]| is_digit(w[0].chars().last()) && is_digit(w[1].chars().next());
+    parts.windows(2).all(valid).then(|| parts.concat())
 }
