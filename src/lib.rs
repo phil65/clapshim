@@ -6,6 +6,7 @@ pub mod manifest;
 pub mod scan;
 pub mod wrap;
 
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 
@@ -56,6 +57,16 @@ fn detect_shell(explicit: Option<&str>) -> Shell {
         "powershell" | "pwsh" => Shell::PowerShell,
         "elvish" => Shell::Elvish,
         _ => Shell::Bash,
+    }
+}
+
+/// Writes to stdout. `print!` panics if nobody reads it any more, as in `clapshim list | head`.
+pub fn print_bytes(output: &[u8]) {
+    let mut stdout = std::io::stdout().lock();
+    if let Err(err) = stdout.write_all(output).and_then(|()| stdout.flush())
+        && err.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        eprintln!("clapshim: {err}");
     }
 }
 

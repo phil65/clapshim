@@ -8,6 +8,13 @@ use clapshim::codegen;
 use clapshim::manifest::{CommandSpec, DispatchSpec, Manifest, manifest_path_for};
 use clapshim::wrap::{self, WrapOptions};
 
+/// `println!` without a panic if the pipe is closed.
+macro_rules! out {
+    ($($arg:tt)*) => {
+        clapshim::print_bytes(format!("{}\n", format_args!($($arg)*)).as_bytes())
+    };
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "clapshim",
@@ -232,11 +239,11 @@ fn print_command_dispatch(spec: &CommandSpec, prefix: &str) {
             DispatchSpec::Direct {
                 module, qualname, ..
             } => {
-                println!("  {label:<24} direct       -> {module}:{qualname}");
+                out!("  {label:<24} direct       -> {module}:{qualname}");
             }
             DispatchSpec::Passthrough { reason } => {
                 let why = reason.as_deref().unwrap_or("unspecified");
-                println!("  {label:<24} passthrough  ({why})");
+                out!("  {label:<24} passthrough  ({why})");
             }
         }
     } else {
@@ -358,7 +365,7 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
                 force,
             })?;
             let (direct, passthrough) = count_dispatch_modes(&manifest.command);
-            println!(
+            out!(
                 "Wrapped '{}' -> {} (commands: {} direct, {} passthrough)",
                 manifest.name,
                 manifest_path.display(),
@@ -369,7 +376,7 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
         }
         Commands::Unwrap { command, bin_dir } => {
             let restored = wrap::unwrap_command(&command, bin_dir.as_deref())?;
-            println!("Restored original '{}'", restored.display());
+            out!("Restored original '{}'", restored.display());
             Ok(ExitCode::SUCCESS)
         }
         Commands::Refresh {
@@ -386,7 +393,7 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
                 for (name, _, _) in wrap::wrapped_manifests(&dir)? {
                     match wrap::refresh_command(&name, Some(&dir), None, no_direct, from_help) {
                         Ok((mp, updated)) => {
-                            println!("Refreshed '{}' -> {}", updated.name, mp.display());
+                            out!("Refreshed '{}' -> {}", updated.name, mp.display());
                         }
                         Err(err) => {
                             has_failed = true;
@@ -403,7 +410,7 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
                     no_direct,
                     from_help,
                 )?;
-                println!("Refreshed '{}' -> {}", updated.name, mp.display());
+                out!("Refreshed '{}' -> {}", updated.name, mp.display());
                 Ok(ExitCode::SUCCESS)
             } else {
                 Err(clapshim::manifest::Error::Message(
@@ -415,14 +422,14 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
             let dir = resolve_bin_dir(bin_dir.as_deref());
             let items = wrap::wrapped_manifests(&dir)?;
             if items.is_empty() {
-                println!("No wrapped commands found for {}", dir.display());
+                out!("No wrapped commands found for {}", dir.display());
                 return Ok(ExitCode::SUCCESS);
             }
             for (name, _, manifest) in items {
                 let manifest = match manifest {
                     Ok(manifest) => manifest,
                     Err(err) => {
-                        println!("{name:<20} {:<10} unreadable ({err})", "-");
+                        out!("{name:<20} {:<10} unreadable ({err})", "-");
                         continue;
                     }
                 };
@@ -432,7 +439,7 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
                 } else {
                     "fresh"
                 };
-                println!(
+                out!(
                     "{:<20} {:<10} {:<7} ({} direct, {} passthrough)",
                     manifest.name,
                     manifest.version.as_deref().unwrap_or("-"),
@@ -458,33 +465,33 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
                 args
             };
             let res = wrap::bench_command(&command, bin_dir.as_deref(), runs, &bench_args)?;
-            println!(
+            out!(
                 "{} {} (median of {} runs):",
                 command,
                 bench_args.join(" "),
                 runs.max(1)
             );
-            println!("  Python   : {:7.1} ms", res.python_median_ms);
-            println!("  clapshim : {:7.2} ms", res.shim_median_ms);
-            println!("  Speedup  : {:7.0}x", res.speedup);
+            out!("  Python   : {:7.1} ms", res.python_median_ms);
+            out!("  clapshim : {:7.2} ms", res.shim_median_ms);
+            out!("  Speedup  : {:7.0}x", res.speedup);
             Ok(ExitCode::SUCCESS)
         }
         Commands::Doctor { bin_dir } => {
             let dir = resolve_bin_dir(bin_dir.as_deref());
             let entries = wrap::doctor(&dir)?;
             if entries.is_empty() {
-                println!("No wrapped commands found for {}", dir.display());
+                out!("No wrapped commands found for {}", dir.display());
                 return Ok(ExitCode::SUCCESS);
             }
             let mut has_issues = false;
             for entry in entries {
                 if entry.issues.is_empty() {
-                    println!("ok   {}", entry.name);
+                    out!("ok   {}", entry.name);
                 } else {
                     has_issues = true;
-                    println!("warn {}", entry.name);
+                    out!("warn {}", entry.name);
                     for issue in entry.issues {
-                        println!("       - {issue}");
+                        out!("       - {issue}");
                     }
                 }
             }
@@ -504,15 +511,14 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
             let manifest = load_target_manifest(&target, bin_dir.as_deref())?;
             if install {
                 let path = wrap::install_completions(&manifest, shell, dynamic)?;
-                println!(
+                out!(
                     "Installed {shell} completions for '{}' -> {}",
                     manifest.name,
                     path.display()
                 );
             } else if dynamic {
-                print!(
-                    "{}",
-                    wrap::dynamic_completion_snippet(&manifest.name, shell)
+                clapshim::print_bytes(
+                    wrap::dynamic_completion_snippet(&manifest.name, shell).as_bytes(),
                 );
             } else {
                 wrap::print_completions(&manifest, shell);
@@ -531,7 +537,7 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
         } => {
             let manifest = load_target_manifest(&target, bin_dir.as_deref())?;
             codegen::generate_standalone_project(&manifest, &out, build)?;
-            println!(
+            out!(
                 "Generated standalone crate for '{}' in {}",
                 manifest.name,
                 out.display()

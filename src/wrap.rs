@@ -607,7 +607,10 @@ pub fn unwrap_command(cmd_name: &str, bin_dir: Option<&Path>) -> Result<PathBuf>
 pub fn print_completions(manifest: &Manifest, shell: Shell) {
     let mut cmd = builder::build_command(manifest);
     let bin_name = manifest.name.clone();
-    clap_complete::generate(shell, &mut cmd, bin_name, &mut std::io::stdout());
+    // `generate` panics if it can't write
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut cmd, bin_name, &mut script);
+    crate::print_bytes(&script);
 }
 
 /// Return a 1-line dynamic completion registration snippet (`CompleteEnv`) for `shell`.
