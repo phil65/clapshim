@@ -56,3 +56,26 @@ fn completion_scripts_of_the_program_ask_the_program() {
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "DEPLOYING");
     }
 }
+
+#[test]
+fn installed_dynamic_zsh_completions_are_registered() {
+    // Failed before the fix: without `#compdef`, zsh ignored the file.
+    let args = ["completions", "{}", "zsh", "--install", "--dynamic"];
+    let (out, dir) = clapshim(&args, &[]);
+    assert!(out.status.success(), "{out:?}");
+    let file = std::fs::read_to_string(dir.path().join(".zfunc/_my-tool")).unwrap();
+    assert_eq!(
+        file,
+        "#compdef my-tool\nsource <(COMPLETE=zsh my-tool)\n_clap_dynamic_completer_my_tool \"$@\"\n"
+    );
+    // The function is the one that the sourced script has
+    let (script, _dir) = clapshim(&["run", "{}"], &[("COMPLETE", "zsh")]);
+    let script = String::from_utf8_lossy(&script.stdout);
+    let function = "function _clap_dynamic_completer_my_tool()";
+    assert!(script.contains(function), "{script}");
+
+    // The printed snippet is for `.zshrc`
+    let (out, _dir) = clapshim(&["completions", "{}", "zsh", "--dynamic"], &[]);
+    let printed = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(printed, "source <(COMPLETE=zsh my-tool)\n");
+}

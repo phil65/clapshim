@@ -492,7 +492,15 @@ pub fn install_completions(manifest: &Manifest, shell: Shell, dynamic: bool) -> 
     }
 
     if dynamic {
-        let snippet = dynamic_completion_snippet(&manifest.name, shell);
+        let mut snippet = dynamic_completion_snippet(&manifest.name, shell);
+        if shell == Shell::Zsh {
+            // zsh only registers files with the first line, and calls the file on the first Tab
+            let function = manifest.name.replace('-', "_");
+            snippet = format!(
+                "#compdef {}\n{snippet}_clap_dynamic_completer_{function} \"$@\"\n",
+                manifest.name
+            );
+        }
         std::fs::write(&target, snippet)?;
     } else {
         let mut buf = Vec::new();
