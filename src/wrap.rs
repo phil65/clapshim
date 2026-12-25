@@ -309,6 +309,42 @@ fn locate_command(cmd_name: &str, bin_dir: Option<&Path>) -> Result<(PathBuf, Pa
     Ok((path, dir))
 }
 
+/// What is at the path of a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// Another program, without a backup
+    NotWrapped,
+    /// clapshim or nothing, and the backup of the original script
+    Wrapped,
+    /// A script that an update of the package has put over clapshim, and an outdated backup
+    Updated,
+    /// clapshim, but no backup
+    NoOriginal,
+}
+
+fn state_of(target_path: &Path, backup_path: &Path) -> State {
+    match (is_shim(target_path), backup_path.exists()) {
+        (true, false) => State::NoOriginal,
+        (false, false) => State::NotWrapped,
+        (false, true) if target_path.exists() => State::Updated,
+        (_, true) => State::Wrapped,
+    }
+}
+
+/// Whether it's clapshim: a link to it, or on Windows a copy.
+fn is_shim(path: &Path) -> bool {
+    match std::fs::read_link(path) {
+        Ok(link) => {
+            let is_running_one = || std::env::current_exe().is_ok_and(|exe| exe == link);
+            link.file_stem().is_some_and(|name| name == "clapshim") || is_running_one()
+        }
+        Err(_) => std::fs::read(path).is_ok_and(|content| {
+            let marker = ORIG_SUFFIX.as_bytes();
+            content.windows(marker.len()).any(|part| part == marker)
+        }),
+    }
+}
+
 /// Wrap an installed Python CLI `<cmd_name>` with a native `clapshim` symlink.
 pub fn wrap_command(opts: WrapOptions<'_>) -> Result<(PathBuf, Manifest)> {
     wrap_and_check(&opts, None, |_| Ok(()))
@@ -324,15 +360,22 @@ fn wrap_and_check(
     let (target_path, bin_dir) = locate_command(opts.cmd_name, opts.bin_dir)?;
 
     let backup_path = backup_path_for(&bin_dir, opts.cmd_name);
-    let already_wrapped = backup_path.exists();
-    if already_wrapped && !opts.force {
+    let state = state_of(&target_path, &backup_path);
+    if state == State::Wrapped && !opts.force {
         return Err(Error::Message(format!(
             "'{}' is already wrapped (use `--force` or `clapshim refresh {}`)",
             opts.cmd_name, opts.cmd_name
         )));
     }
+    if state == State::NoOriginal {
+        return Err(Error::Message(format!(
+            "'{}' is clapshim itself, and there is no original script at {} (install its package again)",
+            opts.cmd_name,
+            backup_path.display()
+        )));
+    }
 
-    let source_script = if already_wrapped {
+    let source_script = if state == State::Wrapped {
         &backup_path
     } else {
         &target_path
@@ -373,7 +416,7 @@ fn wrap_and_check(
     std::fs::write(&new_manifest.0, serde_json::to_string_pretty(&manifest)?)?;
     std::fs::rename(&new_manifest.0, &manifest_path)?;
 
-    if !already_wrapped {
+    if state != State::Wrapped {
         std::fs::rename(&target_path, &backup_path)?;
     }
     install_shim_link(&std::env::current_exe()?, &target_path)?;
@@ -399,7 +442,7 @@ pub fn refresh_command(
     no_direct: bool,
     from_help: bool,
 ) -> Result<(PathBuf, Manifest)> {
-    let (_, dir) = locate_command(cmd_name, bin_dir)?;
+    let (path, dir) = locate_command(cmd_name, bin_dir)?;
     let old = Manifest::load(&manifest_path_for(&dir, cmd_name)).ok();
     let recorded = old
         .as_ref()
@@ -413,7 +456,11 @@ pub fn refresh_command(
         .filter(|p| is_name(p) || is_file(p));
     // Without a record (`--python` wasn't one before): what the application was loaded with
     let from_app = old.as_ref().filter(|old| !old.is_from_help());
-    let known_python = from_app.map(|old| old.python.as_str()).filter(is_file);
+    let is_updated = state_of(&path, &backup_path_for(&dir, cmd_name)) == State::Updated;
+    let known_python = from_app
+        .filter(|_| !is_updated) // the new script names its own
+        .map(|old| old.python.as_str())
+        .filter(is_file);
     let options = WrapOptions {
         cmd_name,
         bin_dir: Some(&dir),
@@ -487,10 +534,14 @@ pub fn unwrap_command(cmd_name: &str, bin_dir: Option<&Path>) -> Result<PathBuf>
             backup_path.display()
         )));
     }
-    if target_path.exists() || target_path.symlink_metadata().is_ok() {
-        std::fs::remove_file(&target_path)?;
+    if state_of(&target_path, &backup_path) == State::Updated {
+        std::fs::remove_file(&backup_path)?; // the script there is newer
+    } else {
+        if target_path.symlink_metadata().is_ok() {
+            std::fs::remove_file(&target_path)?;
+        }
+        std::fs::rename(&backup_path, &target_path)?;
     }
-    std::fs::rename(&backup_path, &target_path)?;
     let manifest_path = manifest_path_for(&dir, cmd_name);
     if manifest_path.exists() {
         let _ = std::fs::remove_file(&manifest_path);
@@ -626,6 +677,13 @@ pub fn doctor(bin_dir: &Path) -> Result<Vec<DoctorEntry>> {
         let backup = backup_path_for(bin_dir, &manifest.name);
         if !backup.exists() {
             issues.push(format!("missing original backup at {}", backup.display()));
+        }
+        if state_of(&cmd_path, &backup) == State::Updated {
+            issues.push(format!(
+                "{} isn't clapshim any more, probably after an update of its package; run `{}`",
+                cmd_path.display(),
+                refresh_hint(&manifest.name, bin_dir)
+            ));
         }
         let py_path = Path::new(&manifest.python);
         if py_path.is_absolute() && !py_path.is_file() {

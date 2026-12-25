@@ -347,3 +347,91 @@ fn refresh_all_continues_after_an_error() {
         assert_eq!(env.manifest(name).command.description, "new");
     }
 }
+
+#[test]
+fn an_updated_script_replaces_the_backup() {
+    // Failed before the fix: pip and uv put a new script over the link. `refresh` and `unwrap`
+    // deleted it and kept the old one, and `doctor` found nothing wrong.
+    let env = Env::new();
+    let script = env.install("tool", "one");
+    let backup = env.bin().join(".tool.clapshim-orig");
+    env.ok(&["wrap", "tool"]);
+    let update = |content: &str| {
+        std::fs::remove_file(&script).unwrap();
+        env.install("tool", content);
+    };
+
+    update("two");
+    let doctor = env.fails(&["doctor"]);
+    assert!(doctor.contains("isn't clapshim any more"), "{doctor}");
+    env.ok(&["refresh", "tool"]);
+    assert!(script.is_symlink());
+    assert_eq!(env.call("tool"), "two");
+    env.ok(&["doctor"]);
+
+    // `wrap` needs no `--force`, the new script isn't wrapped
+    update("three");
+    env.ok(&["wrap", "tool"]);
+    assert_eq!(env.call("tool"), "three");
+    env.fails(&["wrap", "tool"]);
+
+    // A failed refresh keeps both
+    update("four");
+    env.export("");
+    env.fails(&["refresh", "tool"]);
+    assert_eq!(env.call("tool"), "four");
+    assert!(backup.exists());
+
+    env.ok(&["unwrap", "tool"]);
+    assert_eq!(env.call("tool"), "four");
+    assert!(!backup.exists() && !env.manifest_path("tool").exists());
+}
+
+#[test]
+fn unwrap_restores_the_script_of_a_wrapped_command() {
+    let env = Env::new();
+    let script = env.install("tool", "one");
+    env.ok(&["wrap", "tool"]);
+    env.ok(&["wrap", "tool", "--force"]);
+    env.ok(&["unwrap", "tool"]);
+    assert!(!script.is_symlink());
+    assert_eq!(env.call("tool"), "one");
+    // also when the link is missing or broken
+    for link in [None, Some("/old/venv/tool")] {
+        env.ok(&["wrap", "tool"]);
+        std::fs::remove_file(&script).unwrap();
+        if let Some(link) = link {
+            std::os::unix::fs::symlink(link, &script).unwrap();
+        }
+        env.ok(&["unwrap", "tool"]);
+        assert_eq!(env.call("tool"), "one");
+    }
+}
+
+#[test]
+fn a_copy_of_clapshim_counts_as_wrapped() {
+    // Windows has copies instead of links
+    let env = Env::new();
+    let script = env.install("tool", "one");
+    env.ok(&["wrap", "tool"]);
+    std::fs::remove_file(&script).unwrap();
+    copy_executable(Path::new(env!("CARGO_BIN_EXE_clapshim")), &script);
+    env.fails(&["wrap", "tool"]);
+    env.ok(&["refresh", "tool"]);
+    assert_eq!(env.call("tool"), "one");
+    env.ok(&["unwrap", "tool"]);
+    assert_eq!(env.call("tool"), "one");
+}
+
+#[test]
+fn clapshim_without_an_original_is_not_wrapped_again() {
+    // Failed before the fix: the link itself became the original, which started itself forever.
+    let env = Env::new();
+    env.install("tool", "one");
+    env.ok(&["wrap", "tool"]);
+    std::fs::remove_file(env.bin().join(".tool.clapshim-orig")).unwrap();
+    for command in ["wrap", "refresh"] {
+        let error = env.fails(&[command, "tool"]);
+        assert!(error.contains("no original script"), "{error}");
+    }
+}
