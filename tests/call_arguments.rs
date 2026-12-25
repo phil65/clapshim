@@ -358,3 +358,54 @@ fn arguments_clap_would_assign_differently_reach_the_program() {
     let lists = [arg("src", json!("+"), true), arg("dst", json!("+"), true)];
     Program::new(passthrough(json!(lists))).assert_passed(&[&["x", "y"]]);
 }
+
+#[test]
+fn environment_variables_are_read_by_the_program() {
+    // Failed before the fix: clap takes only `true` and `false` for a flag, reports an error
+    // for empty variables, and doesn't split them for lists.
+    let demo = Program::new(json!({
+        "name": "demo",
+        "has_callback": true,
+        "params": [{"name": "root", "opts": ["--root"], "is_flag": true, "envvar": "DEMO_ROOT"}],
+        "subcommands": {"run": {
+            "name": "run",
+            "has_callback": true,
+            "dispatch": {"mode": "direct", "module": "prog_mod", "qualname": "direct"},
+            "params": [
+                {"name": "debug", "opts": ["--debug"], "is_flag": true, "default": false,
+                 "envvar": "DEMO_DEBUG"},
+                {"name": "n", "opts": ["--n"], "nargs": 1, "type": "int", "required": true,
+                 "envvar": "DEMO_N"},
+                {"name": "words", "opts": ["--words"], "multiple": true, "default": [],
+                 "envvar": "DEMO_WORDS"},
+            ],
+        }},
+    }));
+    let python = r#"python ["run"]"#;
+    for env in [
+        ("DEMO_DEBUG", "1"),
+        ("DEMO_DEBUG", ""),
+        ("DEMO_N", ""),
+        ("DEMO_N", "3"),
+        ("DEMO_WORDS", "a b"),
+        ("DEMO_ROOT", "yes"),
+    ] {
+        assert_eq!(demo.call_with_env(&["run"], &[env]), python, "{env:?}");
+        assert_eq!(
+            demo.call_with_env(&["run", "--help"], &[env]),
+            "help",
+            "{env:?}"
+        );
+        assert_eq!(
+            demo.call_with_env(&["run", "--typo"], &[env]),
+            "rejected",
+            "{env:?}"
+        );
+    }
+    // The command line comes first, so the variable doesn't matter
+    assert_eq!(
+        demo.call_with_env(&["run", "--n", "4"], &[("DEMO_N", "x")]),
+        r#"direct {"debug": false, "n": 4, "words": []}"#
+    );
+    demo.assert_rejected(&[&["run"]]);
+}

@@ -26,6 +26,7 @@ pub fn passthrough_reason(root: &CommandSpec, args: &[String]) -> Option<String>
         args,
         next: 0,
         command: root,
+        parents: Vec::new(),
         given: Vec::new(),
         words: 0,
         options_after_words: false,
@@ -42,6 +43,7 @@ struct Scan<'a> {
     next: usize,
     /// The command found so far.
     command: &'a CommandSpec,
+    parents: Vec<&'a CommandSpec>,
     /// The options found so far, of all commands.
     given: Vec<&'a ParamSpec>,
     /// Number of positional arguments of `command` found so far.
@@ -67,6 +69,7 @@ impl<'a> Scan<'a> {
                 self.options_after_words |= self.words > 0;
                 self.option(token)?;
             } else if let Some(sub) = self.command.subcommands.get(token) {
+                self.parents.push(self.command);
                 self.command = sub;
                 self.words = 0;
                 self.options_after_words = false;
@@ -183,6 +186,22 @@ impl<'a> Scan<'a> {
         let words = positionals(self.command).count();
         if !self.command.subcommands.is_empty() && self.words <= words {
             return for_python("no subcommand");
+        }
+        // The frameworks have their own rules for these: words for yes and no, empty ones, lists
+        let mut params = self
+            .parents
+            .iter()
+            .chain([&self.command])
+            .flat_map(|c| &c.params);
+        if let Some(name) = params.find_map(|param| {
+            let given = self.given.iter().any(|given| std::ptr::eq(*given, param));
+            let name = param
+                .envvar
+                .as_deref()
+                .filter(|name| !given && !name.is_empty())?;
+            std::env::var_os(name).map(|_| name)
+        }) {
+            return for_python(format!("the environment variable '{name}' is set"));
         }
         GO_ON
     }

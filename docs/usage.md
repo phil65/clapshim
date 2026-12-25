@@ -23,7 +23,8 @@ found on its own.
 1. If a watched source file has changed since `wrap`, the call goes to Python unchanged.
 2. Calls that only the program itself can parse go to Python as well: without a subcommand, with an option
    like `--version` that the program handles before all others, with an option given twice or its name
-   shortened, with a value that starts with `-`, or with arguments on both sides of an option.
+   shortened, with a value that starts with `-`, with arguments on both sides of an option, or if an option takes
+   its value from an environment variable.
 3. `--help` and wrong arguments are answered without Python, also `--version` if the program has no such
    option itself.
 4. A valid command is run by Python, either directly (only the function's module is imported and the
