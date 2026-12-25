@@ -17,6 +17,10 @@ struct Program {
 
 impl Program {
     fn new(command: Value) -> Self {
+        Self::with_entrypoint(command, "main")
+    }
+
+    fn with_entrypoint(command: Value, attr: &str) -> Self {
         let dir = TempDir::new().unwrap();
         std::fs::write(
             dir.path().join("prog_mod.py"),
@@ -38,7 +42,7 @@ def direct(**kwargs):
             "name": "demo",
             "version": "1.0",
             "python": "python3",
-            "entrypoint": {"module": "prog_mod", "attr": "main"},
+            "entrypoint": {"module": "prog_mod", "attr": attr},
             "command": command,
         });
         std::fs::write(dir.path().join("demo.json"), manifest.to_string()).unwrap();
@@ -569,4 +573,11 @@ fn undeclared_arguments_are_forwarded_where_the_program_takes_them() {
     demo.assert_passed(&[&["Bob"]]);
     demo.assert_rejected(&[&[]]);
     assert_eq!(demo.call(&["--name", "Bob"]), r#"direct {"name": "Bob"}"#);
+}
+
+#[test]
+fn entry_points_with_extras_can_be_run() {
+    // Failed before the fix: `module 'mcp.cli' has no attribute 'app [cli]'`
+    let demo = Program::with_entrypoint(passthrough(json!([])), "main [cli]");
+    demo.assert_passed(&[&[]]);
 }

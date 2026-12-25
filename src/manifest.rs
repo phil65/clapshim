@@ -210,6 +210,10 @@ impl Manifest {
                 expected: SUPPORTED_SCHEMA_VERSION,
             });
         }
+        // `mcp.cli:app [cli]`: the extras an entry point needs aren't part of the name
+        if let Some((attr, _)) = manifest.entrypoint.attr.split_once('[') {
+            manifest.entrypoint.attr = attr.trim_end().to_string();
+        }
         name_by_key(&mut manifest.command);
         crate::cleo::complete(&mut manifest.command);
         Ok(manifest)
