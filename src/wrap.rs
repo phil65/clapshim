@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use clap_complete::Shell;
 
+use crate::env_defaults;
 use crate::escape;
 use crate::manifest::{Error, Manifest, Result, WrapRecord, manifest_path_for};
 use crate::shebang::{self, Python};
@@ -215,6 +216,7 @@ pub fn export_manifest_via_python(
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    create_private(out_path)?;
     // `Err` has the reason
     let export = |extra_pythonpath: Option<&Path>| -> std::result::Result<(), String> {
         let output = run_synth_clap(
@@ -259,11 +261,23 @@ pub fn export_manifest_via_python(
         )));
     }
     let mut manifest = Manifest::load(out_path)?;
+    env_defaults::remove(&mut manifest.command);
     if exported_by_host {
         // It has the exporter's own interpreter, which can't run the program and may be temporary
         manifest.python = python.to_string();
     }
     Ok(manifest)
+}
+
+/// An empty file that only the user can read: the export has values of the user's environment.
+fn create_private(path: &Path) -> Result<()> {
+    let _ = std::fs::remove_file(path);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?;
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -421,6 +435,8 @@ fn wrap_and_check(
         from_help: opts.from_help,
         python: opts.python.map(absolute_python).transpose()?,
     });
+    // A new file: other users of the command have to read it, unlike the export
+    std::fs::remove_file(&new_manifest.0)?;
     std::fs::write(&new_manifest.0, serde_json::to_string_pretty(&manifest)?)?;
 
     // The export takes time: another call or an update of the package may have been faster

@@ -29,6 +29,7 @@ Preview with `uvx zensical serve`. Links between README sections use the site's 
   standalone mode (return value ignored, `Exit` / `Abort` / `ClickException` -> exit code + message).
 - `src/lib.rs` — `dispatch_manifest*`; `dispatch_os_args` (multicall entry) passes arguments that are
   not valid Unicode straight to Python (`clap` can't parse them; `env::args()` would panic).
+- `src/env_defaults.rs` — removes defaults from the exported manifest that are the value of a variable.
 - `src/wrap.rs` — `wrap` / `unwrap` / `refresh` / `list` / `completions` management commands.
   `wrap` records its options (`--app`, `--no-direct`, `--from-help`) in the manifest's
   `wrap_options`; `refresh` (also the background auto-refresh) reuses them.
