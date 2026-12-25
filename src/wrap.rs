@@ -99,7 +99,7 @@ fn resolve_clinspector_via_uv() -> Option<PathBuf> {
             "run",
             "--no-project",
             "--with",
-            "clinspector>=2.3.0",
+            "clinspector>=2.6.0",
             "python",
             "-c",
             "import clinspector.synthesis.synth_clap, pathlib; print(pathlib.Path(clinspector.__file__).parent.parent)",
@@ -181,7 +181,7 @@ fn run_from_help_via_host_python(
         "--python",
         ">=3.14",
         "--with",
-        "clinspector>=2.4.1",
+        "clinspector>=2.6.0",
         "python",
         "-m",
         "clinspector.synthesis.synth_clap",
@@ -255,7 +255,7 @@ pub fn export_manifest_via_python(
     {
         return Err(Error::Message(format!(
             "failed to export manifest for '{cmd_name}' using `{python}`:\n{stderr}\n\
-             (hint: install `clinspector>=2.4.1` or make `uv` available on PATH)"
+             (hint: install `clinspector>=2.6.0` or make `uv` available on PATH)"
         )));
     }
     let mut manifest = Manifest::load(out_path)?;
