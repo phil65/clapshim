@@ -251,3 +251,31 @@ fn refresh_does_not_replace_the_application_with_its_help() {
     env.ok(&["refresh", "other"]);
     assert_eq!(env.manifest("other").command.description, "object");
 }
+
+#[test]
+fn a_program_for_an_older_python_keeps_its_interpreter() {
+    // Failed before the fix: the manifest had the interpreter of the temporary environment that
+    // `uv` had made for the export, so the calls of the command failed.
+    let env = Env::new();
+    let script = env.install("tool", "one");
+    let uv_dir = env.path().join("uv-bin");
+    std::fs::create_dir_all(&uv_dir).unwrap();
+    std::fs::remove_file(env.path().join("export")).unwrap();
+    write_executable(
+        &uv_dir.join("uv"),
+        r#"#!/bin/sh
+for a in "$@"; do out="$a"; done
+[ "$1 $2 $3" = "run --no-project --python" ] || exit 1
+printf '{"schema_version":1,"name":"tool","python":"/tmp/gone/python","entrypoint":{"module":"","attr":""},"command":{"name":"tool"}}' > "$out"
+"#,
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_clapshim"))
+        .args(["wrap", "tool", "--bin-dir", env.bin().to_str().unwrap()])
+        .env("PATH", format!("{}:/usr/bin:/bin", uv_dir.display()))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", output(&out));
+    assert!(script.is_symlink());
+    let python = env.path().join("py");
+    assert_eq!(env.manifest("tool").python, python.to_str().unwrap());
+}

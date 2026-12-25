@@ -229,6 +229,7 @@ pub fn export_manifest_via_python(
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let mut exported_by_host = false;
     let mut output = run_synth_clap(
         python,
         cmd_name,
@@ -266,6 +267,7 @@ pub fn export_manifest_via_python(
         && fallback_out.status.success()
     {
         output = fallback_out;
+        exported_by_host = true;
     }
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -274,7 +276,12 @@ pub fn export_manifest_via_python(
              (hint: install `clinspector>=2.4.1` or make `uv` available on PATH)"
         )));
     }
-    Manifest::load(out_path)
+    let mut manifest = Manifest::load(out_path)?;
+    if exported_by_host {
+        // It has the exporter's own interpreter, which can't run the program and may be temporary
+        manifest.python = python.to_string();
+    }
+    Ok(manifest)
 }
 
 #[derive(Debug)]
