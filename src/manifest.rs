@@ -194,13 +194,14 @@ impl Manifest {
             return Err(Error::ManifestNotFound(path.to_path_buf()));
         }
         let raw = std::fs::read_to_string(path)?;
-        let manifest: Self = serde_json::from_str(&raw)?;
+        let mut manifest: Self = serde_json::from_str(&raw)?;
         if manifest.schema_version != SUPPORTED_SCHEMA_VERSION {
             return Err(Error::UnsupportedSchema {
                 found: manifest.schema_version,
                 expected: SUPPORTED_SCHEMA_VERSION,
             });
         }
+        name_by_key(&mut manifest.command);
         Ok(manifest)
     }
 
@@ -233,6 +234,15 @@ impl Manifest {
             }
         }
         false
+    }
+}
+
+/// Give each subcommand the name it is called by: its key (`group.add_command(list_items, "ls")`
+/// is exported as `"ls": {"name": "list-items"}`).
+fn name_by_key(spec: &mut CommandSpec) {
+    for (key, sub) in &mut spec.subcommands {
+        sub.name.clone_from(key);
+        name_by_key(sub);
     }
 }
 
