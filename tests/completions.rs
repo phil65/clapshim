@@ -79,3 +79,27 @@ fn installed_dynamic_zsh_completions_are_registered() {
     let printed = String::from_utf8_lossy(&out.stdout);
     assert_eq!(printed, "source <(COMPLETE=zsh my-tool)\n");
 }
+
+#[test]
+fn a_closed_pipe_is_no_panic() {
+    // Failed before the fix: exit code 101 and a panic message, as in `completions my-tool zsh | head`
+    let (_, dir) = clapshim(&["run", "{}", "--help"], &[]);
+    let path = dir.path().join("my-tool.json");
+    let path = path.to_str().unwrap();
+    for args in [
+        &["completions", path, "zsh"][..],
+        &["completions", path, "zsh", "--dynamic"],
+        &["run", path, "--show-completion"],
+        &["list", "--bin-dir", path],
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = Command::new(env!("CARGO_BIN_EXE_clapshim"))
+            .args(args)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+    }
+}
