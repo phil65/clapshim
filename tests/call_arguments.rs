@@ -170,3 +170,54 @@ fn defaults_the_option_itself_does_not_accept_are_no_error() {
     assert!(help.contains(line), "{help}");
     assert!(help.contains("[default: 0]"), "{help}");
 }
+
+#[test]
+fn eager_options_reach_the_program_without_the_required_arguments() {
+    // Failed before the fix: clap checks for the subcommand and required arguments first, the
+    // frameworks handle `--version` and other eager options before that.
+    let version = json!({"name": "version", "opts": ["-V", "--version"], "is_flag": true,
+                         "is_eager": true, "expose_value": false});
+    let file = json!({"name": "file", "param_type_name": "argument", "required": true});
+    let demo = Program::new(group(
+        json!([version, {"name": "dir", "opts": ["--dir"], "nargs": 1}]),
+        json!({
+            "cat": {"name": "cat", "has_callback": true, "params": [version, file]},
+            // argparse's `action="version"`, which isn't marked as eager
+            "arg": {"name": "arg", "has_callback": true, "params": [
+                {"name": "version", "opts": ["--version"], "is_flag": true}, file]},
+        }),
+    ));
+    demo.assert_passed(&[
+        &["--version"],
+        &["--dir", "x", "-V"],
+        &["cat", "--version"],
+        &["arg", "--version"],
+    ]);
+    // Not an option here, and other errors are still found by clap
+    demo.assert_passed(&[&["cat", "--", "--version"]]);
+    demo.assert_rejected(&[&["cat"], &["cat", "--typo"], &["typo", "--version"]]);
+    assert_eq!(demo.call(&["cat", "--help"]), "help");
+}
+
+#[test]
+fn programs_can_be_called_without_a_subcommand() {
+    // Failed before the fix: the manifest doesn't say whether a subcommand is required, and
+    // clapshim reported an error for each call without one.
+    let demo = Program::new(group(
+        json!([{"name": "dir", "opts": ["--dir"], "nargs": 1}]),
+        json!({
+            "status": {"name": "status", "has_callback": true, "params": []},
+            "sub": {"name": "sub", "params": [], "subcommands": {
+                "deep": {"name": "deep", "has_callback": true, "params": []}}},
+        }),
+    ));
+    demo.assert_passed(&[
+        &[],
+        &["--dir", "status"],
+        &["--dir", "x", "sub"],
+        &["sub", "deep"],
+    ]);
+    demo.assert_rejected(&[&["typo"], &["sub", "typo"], &["--dir"], &["--typo"]]);
+    assert_eq!(demo.call(&["--help"]), "help");
+    assert_eq!(demo.call(&["sub", "--help"]), "help");
+}
