@@ -352,17 +352,19 @@ fn run_management(cli: Cli) -> clapshim::manifest::Result<ExitCode> {
         } => {
             if all {
                 let dir = resolve_bin_dir(bin_dir.as_deref());
-                for (_, manifest) in wrap::list_wrapped(&dir)? {
-                    let (mp, updated) = wrap::refresh_command(
-                        &manifest.name,
-                        Some(&dir),
-                        None,
-                        no_direct,
-                        from_help,
-                    )?;
-                    println!("Refreshed '{}' -> {}", updated.name, mp.display());
+                let mut has_failed = false;
+                for (name, _, _) in wrap::wrapped_manifests(&dir)? {
+                    match wrap::refresh_command(&name, Some(&dir), None, no_direct, from_help) {
+                        Ok((mp, updated)) => {
+                            println!("Refreshed '{}' -> {}", updated.name, mp.display());
+                        }
+                        Err(err) => {
+                            has_failed = true;
+                            eprintln!("clapshim: can't refresh '{name}': {err}");
+                        }
+                    }
                 }
-                Ok(ExitCode::SUCCESS)
+                Ok(ExitCode::from(u8::from(has_failed)))
             } else if let Some(cmd) = command {
                 let (mp, updated) = wrap::refresh_command(
                     &cmd,

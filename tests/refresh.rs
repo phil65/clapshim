@@ -326,3 +326,24 @@ fn refresh_remembers_the_interpreter() {
     env.ok(&["refresh", "tool"]);
     assert_eq!((exports("other.log"), exports("py.log")), (4, 1));
 }
+
+#[test]
+fn refresh_all_continues_after_an_error() {
+    // Failed before the fix: it stopped at the first command that failed, and skipped commands
+    // with an unreadable manifest without a word.
+    let env = Env::new();
+    for name in ["a", "b", "c"] {
+        env.install(name, name);
+        env.ok(&["wrap", name]);
+    }
+    std::fs::remove_file(env.bin().join(".a.clapshim-orig")).unwrap();
+    std::fs::remove_file(env.bin().join("a")).unwrap();
+    std::fs::write(env.manifest_path("b"), "").unwrap();
+    env.export(&manifest("new", "{}"));
+    let text = env.fails(&["refresh", "--all"]);
+    assert!(text.contains("can't refresh 'a': "), "{text}");
+    for name in ["b", "c"] {
+        assert!(text.contains("Refreshed 'tool'"), "{text}");
+        assert_eq!(env.manifest(name).command.description, "new");
+    }
+}
