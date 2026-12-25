@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode};
 
 use serde_json::{Map, Value};
 
 use crate::manifest::{Error, Manifest, Result};
+use crate::shebang::Python;
 
 // Both snippets first drop the working directory that `python -c` puts in front of
 // `sys.path` (unless safe-path mode already omits it): a console script never imports from
@@ -22,6 +23,22 @@ for part in attr_path.split("."):
     obj = getattr(obj, part)
 # Like the generated console script: `sys.exit(main())`
 raise SystemExit(obj())
+"#;
+
+// Runs the renamed original script under the name of the command. `runpy.run_path()` would set
+// `sys.argv[0]` to the path of the file.
+const SCRIPT_SNIPPET: &str = r#"
+def _script():
+    global __file__, _script
+    import os, sys
+    del _script
+    __file__ = sys.argv[1]
+    del sys.argv[:2]
+    if not getattr(sys.flags, "safe_path", False):
+        sys.path[0] = os.path.dirname(os.path.realpath(__file__))
+    with open(__file__, "rb") as file:
+        return compile(file.read(), __file__, "exec", dont_inherit=True)
+exec(_script())
 "#;
 
 // Direct dispatch calls a Click / Typer callback; it mirrors their standalone mode: the
@@ -183,9 +200,7 @@ except (Exception, KeyboardInterrupt) as exc:
 pub fn exec_passthrough<S: AsRef<OsStr>>(manifest: &Manifest, raw_args: &[S]) -> Result<ExitCode> {
     if manifest.entrypoint.module.is_empty() || manifest.entrypoint.attr.is_empty() {
         if let Some(script) = &manifest.original_script {
-            let mut cmd = ProcessCommand::new(script);
-            cmd.args(raw_args);
-            return run_or_exec(cmd);
+            return exec_original(Path::new(script), &manifest.name, raw_args);
         }
         return Err(Error::Message(format!(
             "manifest for '{}' has no entrypoint module/attr or original_script for passthrough execution",
@@ -193,12 +208,38 @@ pub fn exec_passthrough<S: AsRef<OsStr>>(manifest: &Manifest, raw_args: &[S]) ->
         )));
     }
     let mut cmd = ProcessCommand::new(&manifest.python);
-    cmd.arg("-c")
+    cmd.args(&manifest.python_options)
+        .arg("-c")
         .arg(PASSTHROUGH_SNIPPET)
         .arg(&manifest.entrypoint.module)
         .arg(&manifest.entrypoint.attr)
-        .arg(program_path(manifest))
+        .arg(program_path(&manifest.name))
         .args(raw_args);
+    run_or_exec(cmd)
+}
+
+/// Execute the original script `.demo.clapshim-orig` as `demo`: usage texts and the completion
+/// scripts of Click have the name in `sys.argv[0]`.
+pub fn exec_original<S: AsRef<OsStr>>(
+    script: &Path,
+    name: &str,
+    raw_args: &[S],
+) -> Result<ExitCode> {
+    let program = program_path(name);
+    let mut cmd = match Python::of(script) {
+        Some(python) => {
+            let mut cmd = python.command();
+            cmd.arg("-c").arg(SCRIPT_SNIPPET).arg(script).arg(program);
+            cmd
+        }
+        None => {
+            let mut cmd = ProcessCommand::new(script);
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::arg0(&mut cmd, program);
+            cmd
+        }
+    };
+    cmd.args(raw_args);
     run_or_exec(cmd)
 }
 
@@ -208,11 +249,11 @@ const MAX_KWARGS_LEN: usize = if cfg!(windows) { 8 * 1024 } else { 100_000 };
 
 /// `sys.argv[0]` of the original console script: the path it was started with, which the shell
 /// has looked up on the `PATH`.
-fn program_path(manifest: &Manifest) -> OsString {
+fn program_path(name: &str) -> OsString {
     let path = PathBuf::from(std::env::args_os().next().unwrap_or_default());
     let is_name = path.components().count() == 1;
     let path = match path.file_name().and_then(OsStr::to_str) {
-        None => return OsString::from(&manifest.name),
+        None => return OsString::from(name),
         Some(name) if is_name => crate::wrap::find_command_in_path(name).unwrap_or(path),
         Some(_) => path,
     };
@@ -222,8 +263,8 @@ fn program_path(manifest: &Manifest) -> OsString {
         _ => path,
     };
     match path.file_name() {
-        Some(name) if name != "clapshim" => path.into(),
-        _ => OsString::from(&manifest.name), // `clapshim run`
+        Some(called) if called != "clapshim" => path.into(),
+        _ => OsString::from(name), // `clapshim run`
     }
 }
 
@@ -245,7 +286,8 @@ pub fn exec_direct<S: AsRef<OsStr>>(
         return exec_passthrough(manifest, raw_args);
     }
     let mut cmd = ProcessCommand::new(&manifest.python);
-    cmd.arg("-c")
+    cmd.args(&manifest.python_options)
+        .arg("-c")
         .arg(DIRECT_DISPATCH_SNIPPET)
         .arg(module)
         .arg(qualname)
@@ -253,7 +295,7 @@ pub fn exec_direct<S: AsRef<OsStr>>(
         .arg(coercions_json)
         .arg(&manifest.entrypoint.module)
         .arg(&manifest.entrypoint.attr)
-        .arg(program_path(manifest))
+        .arg(program_path(&manifest.name))
         .args(raw_args);
     run_or_exec(cmd)
 }
