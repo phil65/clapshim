@@ -490,5 +490,5 @@ fn multicall_symlink_and_staleness_fallback() {
     assert!(stale_out.status.success());
     let parsed: Value = serde_json::from_slice(&stale_out.stdout).unwrap();
     assert_eq!(parsed["mode"], "passthrough");
-    assert_eq!(parsed["argv"], json!(["mytool", "build", "dist"]));
+    assert_eq!(parsed["argv"], json!([link_path, "build", "dist"]));
 }

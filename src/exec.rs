@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
 use std::process::{Command as ProcessCommand, ExitCode};
 
 use serde_json::{Map, Value};
@@ -23,17 +24,25 @@ for part in attr_path.split("."):
 raise SystemExit(obj())
 "#;
 
-// Direct dispatch calls a Click / Typer callback; it mirrors Click's standalone mode: the
-// return value is ignored (exit 0) and Click's exceptions end in their exit code and message
-// instead of a traceback.
+// Direct dispatch calls a Click / Typer callback; it mirrors their standalone mode: the
+// return value is ignored (exit 0) and their exceptions end in their exit code and message
+// instead of a traceback. In Cyclopts, the application decides what happens with a return value
+// (by default it's printed or the exit code), so these programs run as a whole.
 const DIRECT_DISPATCH_SNIPPET: &str = r#"
 import sys
 if not getattr(sys.flags, "safe_path", False) and sys.path and sys.path[0] == "":
     del sys.path[0]
-import importlib, json, pathlib
-mod_name, qualname, raw_kwargs, raw_coercions = sys.argv[1:5]
+import errno, importlib, importlib.util, inspect, json, pathlib
+mod_name, qualname, raw_kwargs, raw_coercions, app_module, app_attr = sys.argv[1:7]
+sys.argv = sys.argv[7:]
 kwargs = json.loads(raw_kwargs)
 coercions = json.loads(raw_coercions)
+
+def _load(module, path):
+    obj = importlib.import_module(module)
+    for part in path.split("."):
+        obj = getattr(obj, part)
+    return obj
 
 def _coerce(val, tag):
     if val is None:
@@ -45,38 +54,126 @@ def _coerce(val, tag):
         return [_coerce(item, inner) for item in val]
     if tag.startswith("enum:"):
         _, emod, equal = tag.split(":", 2)
-        cls = importlib.import_module(emod)
-        for part in equal.split("."):
-            cls = getattr(cls, part)
-        return cls(val)
+        return _load(emod, equal)(val)
     return val
 
+def _load_app():
+    try:
+        return _load(app_module, app_attr)
+    except Exception:
+        return None
+
+def _is_from(obj, *frameworks):
+    return any(cls.__module__.partition(".")[0] in frameworks for cls in type(obj).__mro__)
+
+def _run_program():
+    raise SystemExit(_load(app_module, app_attr)())
+
+def _value_if_not_given(func, name, fallback):
+    """The value of a flag or list that wasn't given; if only the program knows it, it runs"""
+    try:
+        param = inspect.signature(func, eval_str=True).parameters[name]
+    except Exception:
+        _run_program()
+    default = param.default
+    options = [default, *getattr(param.annotation, "__metadata__", ())]
+    options = [obj for obj in options if type(obj).__module__ == "typer.models"]
+    if options and default is options[0]:  # `tags = typer.Option(None)`
+        default = default.default
+    is_missing = default is inspect.Parameter.empty
+    # Typer calls a function given as the default, and converts what it returns
+    if default is ... or callable(default) and not is_missing or options and is_missing:
+        _run_program()
+    if options:
+        return default
+    # Click passes its own value (`()`), whatever default the function has. Typer passes that
+    # default, and needs an annotation for a list.
+    is_empty = is_missing or default is not None and not default
+    if isinstance(fallback, list) and (is_empty or param.annotation is inspect.Parameter.empty):
+        return fallback
+    if any(cls.__module__ == "typer.main" for cls in type(_load_app()).__mro__):
+        return fallback if is_missing else default
+    _run_program()
+
+def _run_cyclopts_app():
+    if "cyclopts" not in sys.modules:
+        # A module with commands of Typer or Click: loading the whole application takes time
+        typer = sys.modules.get("typer", object())
+        values = [*getattr(func, "__globals__", {}).values()]
+        if any(value is typer or _is_from(value, "typer", "click") for value in values):
+            return
+        if importlib.util.find_spec("cyclopts") is None:
+            return
+    app = _load_app()
+    if app is not None and "cyclopts" in sys.modules and not _is_from(app, "typer", "click"):
+        raise SystemExit(app())
+
+class _ClosedPipe:
+    """Click's `PacifyFlushWrapper`: no error for the closed pipe when Python exits"""
+    def __init__(self, stream):
+        self.stream = stream
+
+    def flush(self):
+        try:
+            self.stream.flush()
+        except BrokenPipeError:
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+def _is_a(exc, name):
+    # Typer has its own copies of Click's exceptions since 0.26
+    modules = ("click.exceptions", "typer.exceptions", "typer._click.exceptions")
+    classes = (getattr(sys.modules.get(module), name, None) for module in modules)
+    return isinstance(exc, tuple(cls for cls in classes if cls is not None))
+
+def _rich_utils(app):
+    core = sys.modules.get("typer.core")
+    has_rich = getattr(core, "HAS_RICH", getattr(core, "rich", None))
+    if has_rich and getattr(app, "rich_markup_mode", "rich") is not None:
+        return importlib.import_module("typer.rich_utils")
+    return None
+
+def _exit_code(exc):
+    """The exit code for an exception, after its message; None if it isn't handled"""
+    if _is_a(exc, "Exit"):
+        return exc.exit_code
+    if isinstance(exc, OSError) and exc.errno == errno.EPIPE:
+        sys.stdout, sys.stderr = _ClosedPipe(sys.stdout), _ClosedPipe(sys.stderr)
+        return 1
+    is_interrupt = isinstance(exc, (EOFError, KeyboardInterrupt))
+    if not (is_interrupt or _is_a(exc, "Abort") or _is_a(exc, "ClickException")):
+        return None
+    app = _load_app()
+    is_typer = _is_from(app, "typer") or "typer.main" in sys.modules and not _is_from(app, "click")
+    if is_typer and isinstance(exc, KeyboardInterrupt):
+        return 130
+    rich_utils = _rich_utils(app) if is_typer else None
+    if _is_a(exc, "ClickException"):
+        rich_utils.rich_format_error(exc) if rich_utils else exc.show()
+        return exc.exit_code
+    if is_interrupt:
+        print(file=sys.stderr)
+    rich_utils.rich_abort_error() if rich_utils else print("Aborted!", file=sys.stderr)
+    return 1
+
 for k, tag in coercions.items():
-    if k in kwargs:
+    if k in kwargs and tag != "default":
         kwargs[k] = _coerce(kwargs[k], tag)
 
-obj = importlib.import_module(mod_name)
-for part in qualname.split("."):
-    obj = getattr(obj, part)
+func = _load(mod_name, qualname)
+for k, tag in coercions.items():
+    if tag == "default" and app_module:
+        kwargs[k] = _value_if_not_given(func, k, kwargs[k])
+_run_cyclopts_app()
 try:
-    obj(**kwargs)
-except (EOFError, KeyboardInterrupt):
-    print(file=sys.stderr)
-    print("Aborted!", file=sys.stderr)
-    raise SystemExit(1)
-except Exception as exc:
-    click_exc = sys.modules.get("click.exceptions")
-    if click_exc is None:
+    func(**kwargs)
+except (Exception, KeyboardInterrupt) as exc:
+    code = _exit_code(exc)
+    if code is None:
         raise
-    if isinstance(exc, click_exc.Exit):
-        raise SystemExit(exc.exit_code)
-    if isinstance(exc, click_exc.Abort):
-        print("Aborted!", file=sys.stderr)
-        raise SystemExit(1)
-    if isinstance(exc, click_exc.ClickException):
-        exc.show()
-        raise SystemExit(exc.exit_code)
-    raise
+    raise SystemExit(code)
 "#;
 
 /// Execute the original Python CLI entrypoint verbatim with the raw `argv`.
@@ -100,14 +197,43 @@ pub fn exec_passthrough<S: AsRef<OsStr>>(manifest: &Manifest, raw_args: &[S]) ->
         .arg(PASSTHROUGH_SNIPPET)
         .arg(&manifest.entrypoint.module)
         .arg(&manifest.entrypoint.attr)
-        .arg(&manifest.name)
+        .arg(program_path(manifest))
         .args(raw_args);
     run_or_exec(cmd)
 }
 
+/// The longest JSON for direct dispatch. Linux allows 128 KiB for a single argument, however long
+/// the command line may be; Windows allows 32767 characters for all of them.
+const MAX_KWARGS_LEN: usize = if cfg!(windows) { 8 * 1024 } else { 100_000 };
+
+/// `sys.argv[0]` of the original console script: the path it was started with, which the shell
+/// has looked up on the `PATH`.
+fn program_path(manifest: &Manifest) -> OsString {
+    let path = PathBuf::from(std::env::args_os().next().unwrap_or_default());
+    let is_name = path.components().count() == 1;
+    let path = match path.file_name().and_then(OsStr::to_str) {
+        None => return OsString::from(&manifest.name),
+        Some(name) if is_name => crate::wrap::find_command_in_path(name).unwrap_or(path),
+        Some(_) => path,
+    };
+    // console scripts drop the ending of `demo.exe`
+    let path = match path.extension() {
+        Some(ext) if cfg!(windows) && ext.eq_ignore_ascii_case("exe") => path.with_extension(""),
+        _ => path,
+    };
+    match path.file_name() {
+        Some(name) if name != "clapshim" => path.into(),
+        _ => OsString::from(&manifest.name), // `clapshim run`
+    }
+}
+
 /// Execute a direct-dispatch-eligible leaf function directly, skipping CLI framework parsing.
-pub fn exec_direct(
+/// The program sees `raw_args` in `sys.argv`. For the coercion `default`, a parameter gets the
+/// default of the function, or its value in `kwargs` if there is none. Falls back to
+/// [`exec_passthrough`] if `kwargs` are too long for a command line.
+pub fn exec_direct<S: AsRef<OsStr>>(
     manifest: &Manifest,
+    raw_args: &[S],
     module: &str,
     qualname: &str,
     kwargs: &Map<String, Value>,
@@ -115,13 +241,20 @@ pub fn exec_direct(
 ) -> Result<ExitCode> {
     let kwargs_json = serde_json::to_string(kwargs)?;
     let coercions_json = serde_json::to_string(coercions)?;
+    if kwargs_json.len() > MAX_KWARGS_LEN {
+        return exec_passthrough(manifest, raw_args);
+    }
     let mut cmd = ProcessCommand::new(&manifest.python);
     cmd.arg("-c")
         .arg(DIRECT_DISPATCH_SNIPPET)
         .arg(module)
         .arg(qualname)
         .arg(kwargs_json)
-        .arg(coercions_json);
+        .arg(coercions_json)
+        .arg(&manifest.entrypoint.module)
+        .arg(&manifest.entrypoint.attr)
+        .arg(program_path(manifest))
+        .args(raw_args);
     run_or_exec(cmd)
 }
 

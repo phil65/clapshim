@@ -244,7 +244,7 @@ fn non_utf8_arguments_pass_through_losslessly() {
     assert!(out.status.success(), "{stderr}");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        r"['semtool', 'pt', 'caf\udce9']"
+        format!(r"['{}', 'pt', 'caf\udce9']", link.display())
     );
 }
 

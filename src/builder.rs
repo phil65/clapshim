@@ -1,5 +1,6 @@
 use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::builder::{BoolishValueParser, PossibleValuesParser, ValueParser};
+use clap::parser::ValueSource;
 use clap::{Arg, ArgAction, ArgMatches, Command, ValueHint};
 use serde_json::{Map, Number, Value};
 
@@ -499,6 +500,35 @@ pub fn extract_kwargs(spec: &CommandSpec, matches: &ArgMatches) -> Map<String, V
     kwargs
 }
 
+/// The flags and lists that weren't given and have no default in the manifest. That can be `None`
+/// (`draft: bool | None = None`), or `False` and an empty list: only the function knows.
+pub fn params_without_value(spec: &CommandSpec, matches: &ArgMatches) -> Vec<String> {
+    let is_open = |param: &ParamSpec| {
+        param.default.is_none() && (is_multi(param) || param.is_flag && !param.count)
+    };
+    let from_user = [
+        Some(ValueSource::CommandLine),
+        Some(ValueSource::EnvVariable),
+    ];
+    let is_given = |id: &str| from_user.contains(&matches.value_source(id));
+    spec.params
+        .iter()
+        .zip(arg_ids(spec))
+        .filter(|(param, _)| param.expose_value && is_open(param))
+        .filter(|(param, id)| {
+            let has_negation = param.is_flag && !param.secondary_opts.is_empty();
+            !is_given(id) && !(has_negation && is_given(&neg_arg_id(id)))
+        })
+        .map(|(param, _)| param.name.clone())
+        .collect()
+}
+
+fn is_multi(param: &ParamSpec) -> bool {
+    param.multiple
+        || matches!(&param.nargs, Some(Nargs::Int(n)) if *n != 1)
+        || matches!(&param.nargs, Some(Nargs::Str(s)) if s == "*" || s == "+")
+}
+
 /// The choice a case-insensitive value stands for (Click passes the declared spelling).
 fn canonical_choice(param: &ParamSpec, value: &str) -> Value {
     let canonical = (!param.case_sensitive)
@@ -544,16 +574,6 @@ fn extract_param_value(param: &ParamSpec, id: &str, matches: &ArgMatches) -> Val
         return param.default.clone().unwrap_or(unset);
     }
 
-    let is_multi = param.multiple
-        || matches!(
-            &param.nargs,
-            Some(Nargs::Int(n)) if *n != 1
-        )
-        || matches!(
-            &param.nargs,
-            Some(Nargs::Str(s)) if s == "*" || s == "+"
-        );
-
     let has_choices = param.choices.as_ref().is_some_and(|c| !c.is_empty());
     let vt = if has_choices {
         "str"
@@ -561,7 +581,7 @@ fn extract_param_value(param: &ParamSpec, id: &str, matches: &ArgMatches) -> Val
         param.value_type.as_deref().unwrap_or("str")
     };
 
-    if is_multi {
+    if is_multi(param) {
         let items: Option<Vec<Value>> = match vt {
             "int" => matches
                 .get_many::<i64>(id)
@@ -580,10 +600,13 @@ fn extract_param_value(param: &ParamSpec, id: &str, matches: &ArgMatches) -> Val
         if let Some(list) = items {
             return Value::Array(list);
         }
-        return param
-            .default
-            .clone()
-            .unwrap_or_else(|| Value::Array(Vec::new()));
+        // An option for two values that wasn't given is None in Click, not an empty list
+        let is_fixed = !param.multiple && matches!(&param.nargs, Some(Nargs::Int(n)) if *n > 1);
+        let unset = match is_fixed {
+            true => Value::Null,
+            false => Value::Array(Vec::new()),
+        };
+        return param.default.clone().unwrap_or(unset);
     }
 
     match vt {
