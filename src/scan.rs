@@ -120,6 +120,9 @@ impl<'a> Scan<'a> {
             self.found(param)?;
             if !is_flag(param) {
                 let value = chars.as_str();
+                if value.starts_with('=') {
+                    return for_python(format!("the '=' in '{token}' can belong to the value"));
+                }
                 return match value {
                     "" => self.values(param),
                     value => check_number(param, value),

@@ -463,3 +463,17 @@ fn options_with_unusual_names_are_no_positional_arguments() {
     demo.assert_passed(&[&[], &["+w"], &["-w"], &["--all"], &["-no-all"]]);
     demo.assert_rejected(&[&["typo"]]);
 }
+
+#[test]
+fn an_equals_sign_after_a_short_option_is_kept() {
+    // Failed before the fix: `-d=x` gave `x`. Click takes `=x`, argparse `x`, but `=x` in `-vd=x`.
+    let demo = Program::new(direct(json!([
+        {"name": "sep", "opts": ["-d", "--sep"], "nargs": 1},
+        {"name": "verbose", "opts": ["-v"], "is_flag": true, "default": false},
+    ])));
+    demo.assert_passed(&[&["-d=x"], &["-vd=x"], &["-d="]]);
+    let kwargs = r#"direct {"sep": "a=b", "verbose": false}"#;
+    for args in [&["-da=b"][..], &["-d", "a=b"], &["--sep=a=b"]] {
+        assert_eq!(demo.call(args), kwargs);
+    }
+}
