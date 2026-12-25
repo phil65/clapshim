@@ -19,6 +19,10 @@ Preview with `uvx zensical serve`. Links between README sections use the site's 
   Checks Click-style ranges (`min` / `max` / `min_open` / `max_open` / `clamp`, Click's error text),
   case-insensitive choices (passes the declared spelling) and passes a flag's `flag_value_json`.
   Options sharing one parameter (Click feature switches) get unique clap ids and always pass through.
+- `src/cleo.rs` — Adds what the manifest of a Cleo application lacks: namespaces, `list`, global options.
+- `src/scan.rs` — Walks over the arguments before `clap` parses them and finds the calls the program has to
+  parse itself (reason with `CLAPSHIM_DEBUG=1`). Only for things clap is known to read differently:
+  unknown options, missing arguments and invalid values stay errors of clapshim.
 - `src/exec.rs` — Unix `execvp` / Windows spawn for direct lazy dispatch and lossless passthrough.
   Both Python snippets drop the cwd entry `python -c` adds to `sys.path` (a console script never
   imports from the cwd). Passthrough exits like `sys.exit(main())`; direct dispatch mirrors Click's

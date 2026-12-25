@@ -4,6 +4,7 @@ use clap::{Arg, ArgAction, ArgMatches, Command, ValueHint};
 use serde_json::{Map, Number, Value};
 
 use crate::manifest::{CommandSpec, Manifest, Nargs, ParamSpec};
+use crate::scan::is_known_to_clap;
 
 const NEG_PREFIX: &str = "__clapshim_neg_";
 const DUP_SEP: &str = "__clapshim_dup_";
@@ -72,10 +73,14 @@ fn build_subcommand(spec: &CommandSpec, version: Option<&str>) -> Command {
     } else if spec.deprecated {
         cmd = cmd.about("[deprecated]".to_string());
     }
+    let mut after_help = other_options_help(spec);
     if let Some(epilog) = &spec.epilog
         && !epilog.is_empty()
     {
-        cmd = cmd.after_help(epilog.clone());
+        after_help.push(epilog.clone());
+    }
+    if !after_help.is_empty() {
+        cmd = cmd.after_help(after_help.join("\n\n"));
     }
     if spec.hidden {
         cmd = cmd.hide(true);
@@ -114,9 +119,35 @@ fn build_subcommand(spec: &CommandSpec, version: Option<&str>) -> Command {
         if !spec.has_callback {
             cmd = cmd.subcommand_required(true).arg_required_else_help(true);
         }
+        // clap's own `help` command would hide the program's (Cleo always has one)
+        if spec.subcommands.contains_key("help") {
+            cmd = cmd.disable_help_subcommand(true);
+        }
     }
 
     cmd
+}
+
+/// The options clap can't have (`-out`, `+w`), for the end of the help.
+fn other_options_help(spec: &CommandSpec) -> Vec<String> {
+    let is_option = |p: &&ParamSpec| p.param_type_name != "argument" && !p.opts.is_empty();
+    let lines: Vec<String> = spec
+        .params
+        .iter()
+        .filter(is_option)
+        .filter(|p| !p.hidden && !is_known_to_clap(p))
+        .map(|p| {
+            let names = [p.opts.join(", "), p.secondary_opts.join(", ")];
+            let names = names.join(" / ");
+            let names = names.trim_end_matches(" / ");
+            let help = p.help.as_deref().unwrap_or_default();
+            format!("  {names}  {help}").trim_end().to_string()
+        })
+        .collect();
+    match lines.is_empty() {
+        true => Vec::new(),
+        false => vec![format!("Other options:\n{}", lines.join("\n"))],
+    }
 }
 
 fn neg_arg_id(name: &str) -> String {
@@ -152,16 +183,23 @@ fn apply_opt_flags(mut arg: Arg, opts: &[String]) -> Arg {
 fn build_args(param: &ParamSpec, id: &str) -> Vec<Arg> {
     let mut out = Vec::new();
     let is_positional = param.param_type_name == "argument" || param.opts.is_empty();
+    // Without a name, clap would take it for a positional argument
+    if !is_positional && !is_known_to_clap(param) {
+        return out;
+    }
 
     let mut arg = Arg::new(id.to_string());
     if !is_positional {
         arg = apply_opt_flags(arg, &param.opts);
     }
 
-    if let Some(help) = &param.help
-        && !help.is_empty()
-    {
-        arg = arg.help(help.clone());
+    let help = param.help.as_deref().unwrap_or_default();
+    let help = match unchecked_default(param) {
+        Some(def) if !def.is_empty() => format!("{help} [default: {def}]").trim_start().to_string(),
+        _ => help.to_string(),
+    };
+    if !help.is_empty() {
+        arg = arg.help(help);
     }
     if let Some(heading) = &param.help_heading
         && !heading.is_empty()
@@ -233,7 +271,7 @@ fn configure_value_arg(mut arg: Arg, param: &ParamSpec) -> Arg {
                 arg = arg.num_args(*n as usize);
             }
             Nargs::Str(s) => match s.as_str() {
-                "*" => arg = arg.num_args(0..),
+                "*" | "..." => arg = arg.num_args(0..),
                 "+" => arg = arg.num_args(1..),
                 "?" => arg = arg.num_args(0..=1),
                 _ => {}
@@ -286,14 +324,50 @@ fn configure_value_arg(mut arg: Arg, param: &ParamSpec) -> Arg {
         }
     }
 
-    if let Some(def) = &param.default
-        && !param.multiple
-        && let Some(def_str) = default_display_str(def)
+    if let Some(def_str) = default_value(param)
+        && accepts(param, &def_str)
     {
         arg = arg.default_value(def_str);
     }
 
     arg
+}
+
+/// The default of a value option as clap gets and shows it.
+fn default_value(param: &ParamSpec) -> Option<String> {
+    let takes_value = !param.is_flag && !param.count && !param.multiple;
+    param
+        .default
+        .as_ref()
+        .filter(|_| takes_value)
+        .and_then(default_display_str)
+}
+
+/// A default the option itself doesn't accept (`choices=["fast"], default="auto"` in argparse,
+/// which doesn't check it). clap would report it as an error, so it's only shown in the help.
+fn unchecked_default(param: &ParamSpec) -> Option<String> {
+    default_value(param).filter(|def| !accepts(param, def))
+}
+
+/// Whether the value parser of `param` takes `value`.
+fn accepts(param: &ParamSpec, value: &str) -> bool {
+    if let Some(choices) = param.choices.as_ref().filter(|c| !c.is_empty()) {
+        return choices
+            .iter()
+            .any(|c| c == value || !param.case_sensitive && c.eq_ignore_ascii_case(value));
+    }
+    let range = NumRange::from_param(param);
+    match (param.value_type.as_deref(), range) {
+        (Some("int"), Some(range)) => range.parse_int(value).is_ok(),
+        (Some("int"), None) => value.parse::<i64>().is_ok(),
+        (Some("float"), Some(range)) => range.parse_float(value).is_ok(),
+        (Some("float"), None) => value.parse::<f64>().is_ok(),
+        (Some("bool"), _) => matches!(
+            value.to_ascii_lowercase().as_str(),
+            "true" | "t" | "yes" | "y" | "on" | "1" | "false" | "f" | "no" | "n" | "off" | "0"
+        ),
+        _ => true,
+    }
 }
 
 /// A numeric range checked like Click's `IntRange` / `FloatRange` (and Typer's `min` / `max`).
@@ -589,6 +663,7 @@ mod tests {
                         clamp: false,
                         is_eager: false,
                         expose_value: true,
+                        allow_positional: false,
                     },
                     ParamSpec {
                         name: "strict".to_string(),
@@ -618,6 +693,7 @@ mod tests {
                         clamp: false,
                         is_eager: false,
                         expose_value: true,
+                        allow_positional: false,
                     },
                     ParamSpec {
                         name: "jobs".to_string(),
@@ -647,6 +723,7 @@ mod tests {
                         clamp: false,
                         is_eager: false,
                         expose_value: true,
+                        allow_positional: false,
                     },
                     ParamSpec {
                         name: "verbose".to_string(),
@@ -676,9 +753,12 @@ mod tests {
                         clamp: false,
                         is_eager: false,
                         expose_value: true,
+                        allow_positional: false,
                     },
                 ],
                 subcommands: BTreeMap::new(),
+                ignore_unknown_options: false,
+                allow_extra_args: false,
             },
         );
         Manifest {
@@ -704,6 +784,8 @@ mod tests {
                 dispatch: DispatchSpec::Passthrough { reason: None },
                 params: vec![],
                 subcommands,
+                ignore_unknown_options: false,
+                allow_extra_args: false,
             },
         }
     }

@@ -111,6 +111,7 @@ fn build_test_manifest(py_dir: &Path, mod_path: &Path) -> Manifest {
                     clamp: false,
                     is_eager: false,
                     expose_value: true,
+                    allow_positional: false,
                 },
                 ParamSpec {
                     name: "color".to_string(),
@@ -140,6 +141,7 @@ fn build_test_manifest(py_dir: &Path, mod_path: &Path) -> Manifest {
                     clamp: false,
                     is_eager: false,
                     expose_value: true,
+                    allow_positional: false,
                 },
                 ParamSpec {
                     name: "strict".to_string(),
@@ -169,6 +171,7 @@ fn build_test_manifest(py_dir: &Path, mod_path: &Path) -> Manifest {
                     clamp: false,
                     is_eager: false,
                     expose_value: true,
+                    allow_positional: false,
                 },
                 ParamSpec {
                     name: "verbose".to_string(),
@@ -198,9 +201,12 @@ fn build_test_manifest(py_dir: &Path, mod_path: &Path) -> Manifest {
                     clamp: false,
                     is_eager: false,
                     expose_value: true,
+                    allow_positional: false,
                 },
             ],
             subcommands: BTreeMap::new(),
+            ignore_unknown_options: false,
+            allow_extra_args: false,
         },
     );
     subcommands.insert(
@@ -244,8 +250,11 @@ fn build_test_manifest(py_dir: &Path, mod_path: &Path) -> Manifest {
                 clamp: false,
                 is_eager: false,
                 expose_value: true,
+                allow_positional: false,
             }],
             subcommands: BTreeMap::new(),
+            ignore_unknown_options: false,
+            allow_extra_args: false,
         },
     );
 
@@ -276,6 +285,8 @@ fn build_test_manifest(py_dir: &Path, mod_path: &Path) -> Manifest {
             dispatch: DispatchSpec::Passthrough { reason: None },
             params: vec![],
             subcommands,
+            ignore_unknown_options: false,
+            allow_extra_args: false,
         },
     }
 }

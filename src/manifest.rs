@@ -85,6 +85,12 @@ pub struct CommandSpec {
     pub params: Vec<ParamSpec>,
     #[serde(default)]
     pub subcommands: BTreeMap<String, CommandSpec>,
+    /// Whether the command takes unknown options as arguments (Click's context setting).
+    #[serde(default)]
+    pub ignore_unknown_options: bool,
+    /// Whether the command takes more arguments than it declares (Click's context setting).
+    #[serde(default)]
+    pub allow_extra_args: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -178,6 +184,9 @@ pub struct ParamSpec {
     pub is_eager: bool,
     #[serde(default = "default_true")]
     pub expose_value: bool,
+    /// Whether the option can also be given by position (Cyclopts).
+    #[serde(default)]
+    pub allow_positional: bool,
 }
 
 fn default_param_type_name() -> String {
@@ -194,13 +203,19 @@ impl Manifest {
             return Err(Error::ManifestNotFound(path.to_path_buf()));
         }
         let raw = std::fs::read_to_string(path)?;
-        let manifest: Self = serde_json::from_str(&raw)?;
+        let mut manifest: Self = serde_json::from_str(&raw)?;
         if manifest.schema_version != SUPPORTED_SCHEMA_VERSION {
             return Err(Error::UnsupportedSchema {
                 found: manifest.schema_version,
                 expected: SUPPORTED_SCHEMA_VERSION,
             });
         }
+        // `mcp.cli:app [cli]`: the extras an entry point needs aren't part of the name
+        if let Some((attr, _)) = manifest.entrypoint.attr.split_once('[') {
+            manifest.entrypoint.attr = attr.trim_end().to_string();
+        }
+        name_by_key(&mut manifest.command);
+        crate::cleo::complete(&mut manifest.command);
         Ok(manifest)
     }
 
@@ -233,6 +248,15 @@ impl Manifest {
             }
         }
         false
+    }
+}
+
+/// Give each subcommand the name it is called by: its key (`group.add_command(list_items, "ls")`
+/// is exported as `"ls": {"name": "list-items"}`).
+fn name_by_key(spec: &mut CommandSpec) {
+    for (key, sub) in &mut spec.subcommands {
+        sub.name.clone_from(key);
+        name_by_key(sub);
     }
 }
 

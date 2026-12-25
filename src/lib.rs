@@ -1,7 +1,9 @@
 pub mod builder;
+mod cleo;
 pub mod codegen;
 pub mod exec;
 pub mod manifest;
+pub mod scan;
 pub mod wrap;
 
 use std::path::Path;
@@ -126,6 +128,20 @@ pub fn dispatch_manifest_with_dir(
             );
         }
         maybe_spawn_background_refresh(manifest, bin_dir);
+        return match exec::exec_passthrough(manifest, raw_args) {
+            Ok(code) => code,
+            Err(err) => {
+                eprintln!("clapshim: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    // 4. Calls that only the program itself can parse
+    if let Some(reason) = scan::passthrough_reason(&manifest.command, raw_args) {
+        if std::env::var_os("CLAPSHIM_DEBUG").is_some() {
+            eprintln!("clapshim: {reason}; passing through to Python");
+        }
         return match exec::exec_passthrough(manifest, raw_args) {
             Ok(code) => code,
             Err(err) => {
