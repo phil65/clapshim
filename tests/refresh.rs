@@ -281,6 +281,16 @@ printf '{"schema_version":1,"name":"tool","python":"/tmp/gone/python","entrypoin
 }
 
 #[test]
+fn an_interpreter_that_cannot_be_started_is_named() {
+    // Failed before the fix: "i/o error: No such file or directory", without any name
+    let env = Env::new();
+    env.install("tool", "one");
+    let error = env.fails(&["wrap", "tool", "--python", "/missing/python"]);
+    assert!(error.contains("using `/missing/python`"), "{error}");
+    assert!(error.contains("can't start the interpreter"), "{error}");
+}
+
+#[test]
 fn refresh_remembers_the_interpreter() {
     // Failed before the fix: `refresh` looked for an interpreter again and found one in which the
     // program isn't installed.

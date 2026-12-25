@@ -63,7 +63,13 @@ pub fn detect_python_for_script(script_path: &Path) -> String {
             } else if parts.len() == 1 && Path::new(parts[0]).is_file() {
                 return parts[0].to_string();
             } else if parts.len() >= 2 && parts[0].ends_with("/env") {
-                return parts[1].to_string();
+                // `env -S NAME=value python3 -u`, or another program: `env -S uv run --script`
+                let is_option = |word: &&&str| word.starts_with('-') || word.contains('=');
+                if let Some(program) = parts[1..].iter().find(|word| !is_option(word))
+                    && is_python(program)
+                {
+                    return (*program).to_string();
+                }
             }
         }
     }
@@ -76,6 +82,12 @@ pub fn detect_python_for_script(script_path: &Path) -> String {
         }
     }
     "python3".to_string()
+}
+
+/// Whether a program is a Python interpreter, by its name: `python3.14`, `/opt/bin/pypy3`
+fn is_python(program: &str) -> bool {
+    let name = Path::new(program).file_name().and_then(|n| n.to_str());
+    name.is_some_and(|name| name.starts_with("python") || name.starts_with("pypy"))
 }
 
 fn find_sibling_clinspector_site_packages() -> Option<PathBuf> {
@@ -229,48 +241,44 @@ pub fn export_manifest_via_python(
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut exported_by_host = false;
-    let mut output = run_synth_clap(
-        python,
-        cmd_name,
-        app_spec,
-        allow_direct,
-        from_help,
-        script_path,
-        out_path,
-        None,
-    )?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    // `Err` has the reason
+    let export = |extra_pythonpath: Option<&Path>| -> std::result::Result<(), String> {
+        let output = run_synth_clap(
+            python,
+            cmd_name,
+            app_spec,
+            allow_direct,
+            from_help,
+            script_path,
+            out_path,
+            extra_pythonpath,
+        )
+        .map_err(|err| format!("can't start the interpreter: {err}"))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).into_owned())
+        }
+    };
+    let mut result = export(None);
+    if let Err(stderr) = &result {
         let missing_clinspector = stderr.contains("No module named 'clinspector")
             || stderr.contains("No module named clinspector");
         if missing_clinspector
             && let Some(extra_sp) =
                 find_sibling_clinspector_site_packages().or_else(resolve_clinspector_via_uv)
         {
-            output = run_synth_clap(
-                python,
-                cmd_name,
-                app_spec,
-                allow_direct,
-                from_help,
-                script_path,
-                out_path,
-                Some(&extra_sp),
-            )?;
+            result = export(Some(&extra_sp));
         }
     }
-    if !output.status.success()
+    let exported_by_host = result.is_err()
         && app_spec.is_none()
-        && let Some(sp) = script_path
-        && let Some(fallback_out) = run_from_help_via_host_python(cmd_name, sp, out_path)
-        && fallback_out.status.success()
+        && script_path
+            .and_then(|script| run_from_help_via_host_python(cmd_name, script, out_path))
+            .is_some_and(|output| output.status.success());
+    if let Err(stderr) = result
+        && !exported_by_host
     {
-        output = fallback_out;
-        exported_by_host = true;
-    }
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(Error::Message(format!(
             "failed to export manifest for '{cmd_name}' using `{python}`:\n{stderr}\n\
              (hint: install `clinspector>=2.4.1` or make `uv` available on PATH)"
@@ -748,6 +756,26 @@ mod tests {
             detect_python_for_script(&tramp_script),
             fake_py.to_string_lossy()
         );
+    }
+
+    #[test]
+    fn detects_the_interpreter_after_env() {
+        let tmp = TempDir::new().unwrap();
+        let script = tmp.path().join("cli");
+        for (shebang, python) in [
+            ("#!/usr/bin/env python3.14", "python3.14"),
+            // Failed before the fix: `-S` was the interpreter
+            ("#!/usr/bin/env -S python3 -u", "python3"),
+            ("#!/usr/bin/env -S A=1 /opt/pypy3 -u", "/opt/pypy3"),
+            ("#!/usr/bin/env -S uv run --script", "python3"),
+        ] {
+            std::fs::write(&script, format!("{shebang}\n")).unwrap();
+            assert_eq!(detect_python_for_script(&script), python, "{shebang}");
+        }
+        // The one next to the script if `env` starts another program
+        std::fs::write(tmp.path().join("python"), "").unwrap();
+        let sibling = tmp.path().join("python");
+        assert_eq!(detect_python_for_script(&script), sibling.to_string_lossy());
     }
 }
 
