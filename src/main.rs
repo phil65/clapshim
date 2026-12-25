@@ -141,8 +141,11 @@ enum Commands {
 }
 
 fn invoked_name() -> Option<String> {
-    let arg0 = std::env::args_os().next()?;
-    let file_name = Path::new(&arg0).file_name()?.to_string_lossy();
+    command_name(Path::new(&std::env::args_os().next()?))
+}
+
+fn command_name(path: &Path) -> Option<String> {
+    let file_name = path.file_name()?.to_string_lossy();
     Some(
         file_name
             .strip_suffix(".exe")
@@ -263,6 +266,27 @@ fn main() -> ExitCode {
     }
 }
 
+/// The manifest next to a command and the command's folder. The command can also be a link to the
+/// wrapped one (`~/.local/bin/d -> ~/project/.venv/bin/demo`), or its folder can be a link.
+fn find_wrapped_command(mut path: PathBuf) -> Option<(PathBuf, PathBuf)> {
+    // as many links as Linux follows
+    for _ in 0..40 {
+        let dir = path.parent()?.to_path_buf();
+        let name = command_name(&path)?;
+        for dir in [Some(dir.clone()), dir.canonicalize().ok()]
+            .into_iter()
+            .flatten()
+        {
+            let manifest_path = manifest_path_for(&dir, &name);
+            if manifest_path.is_file() {
+                return Some((manifest_path, dir));
+            }
+        }
+        path = dir.join(std::fs::read_link(&path).ok()?);
+    }
+    None
+}
+
 fn run_multicall(prog: &str) -> ExitCode {
     // `args_os`: `args()` panics on arguments that are not valid Unicode
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -276,27 +300,21 @@ fn run_multicall(prog: &str) -> ExitCode {
         }
     });
 
-    let manifest_path = invoked_path
-        .as_deref()
-        .and_then(Path::parent)
-        .map(|dir| manifest_path_for(dir, prog))
-        .filter(|p| p.is_file())
-        .or_else(|| {
-            let dir = resolve_bin_dir(None);
-            let p = manifest_path_for(&dir, prog);
-            p.is_file().then_some(p)
-        });
+    let found = invoked_path.and_then(find_wrapped_command).or_else(|| {
+        let dir = resolve_bin_dir(None);
+        let p = manifest_path_for(&dir, prog);
+        p.is_file().then_some((p, dir))
+    });
 
-    let Some(path) = manifest_path else {
+    let Some((path, bin_dir)) = found else {
         eprintln!(
             "clapshim: no manifest found for '{prog}' (run `clapshim wrap {prog}` or `clapshim unwrap {prog}`)"
         );
         return ExitCode::from(1);
     };
 
-    let origin_bin_dir = invoked_path.as_deref().and_then(Path::parent);
     match Manifest::load(&path) {
-        Ok(manifest) => clapshim::dispatch_os_args(&manifest, &raw_args, origin_bin_dir),
+        Ok(manifest) => clapshim::dispatch_os_args(&manifest, &raw_args, Some(&bin_dir)),
         Err(err) => {
             eprintln!("clapshim: failed to load {}: {err}", path.display());
             ExitCode::from(1)
