@@ -53,6 +53,10 @@ impl Setup {
         self.dir.path().join("python3")
     }
 
+    fn manifest(&self) -> PathBuf {
+        self.dir.path().join("share/clapshim/tool.json")
+    }
+
     fn clapshim(&self, command: &str, envs: &[(&str, &str)]) {
         self.clapshim_with(command, &[], envs);
     }
@@ -146,4 +150,45 @@ fn other_programs_are_started_as_before() {
     write_program(&setup.bin().join("tool"), script);
     setup.wrap_with_python(&[]);
     assert_eq!(text(&setup.call(&["x"]).stdout), ".tool.clapshim-orig x");
+}
+
+#[test]
+fn an_unreadable_manifest_runs_the_original_script() {
+    // Failed before the fix: every call ended with "failed to load" and exit code 1.
+    let setup = Setup::new();
+    let script = "#!/usr/bin/env python3\nimport sys\nprint(sys.argv[1:])\nsys.exit(3)\n";
+    write_program(&setup.bin().join("tool"), script);
+    setup.wrap_with_python(&[]);
+    let good = std::fs::read_to_string(setup.manifest()).unwrap();
+    let other_schema = good.replace(r#""schema_version": 1"#, r#""schema_version": 2"#);
+    assert_ne!(good, other_schema);
+    let backup = setup.bin().join(".tool.clapshim-orig");
+    let away = setup.dir.path().join("away");
+    for manifest in ["", &good[..20], &other_schema] {
+        std::fs::write(setup.manifest(), manifest).unwrap();
+        let out = setup.call(&["x", "--n"]);
+        assert_eq!(text(&out.stdout), "['x', '--n']", "{out:?}");
+        assert_eq!(out.status.code(), Some(3));
+        let message = text(&out.stderr);
+        assert!(message.contains("clapshim refresh tool"), "{message}");
+
+        std::fs::rename(&backup, &away).unwrap();
+        assert_eq!(setup.call(&[]).status.code(), Some(1));
+        std::fs::rename(&away, &backup).unwrap();
+    }
+}
+
+#[test]
+fn refresh_keeps_the_options_in_a_manifest_of_another_version() {
+    // Failed before the fix: `--no-direct` was forgotten.
+    let setup = Setup::new();
+    write_program(&setup.bin().join("tool"), "#!/usr/bin/env python3\n");
+    let python = setup.python();
+    let options = ["--no-direct", "--python", python.to_str().unwrap()];
+    setup.clapshim_with("wrap", &options, &[]);
+    let good = std::fs::read_to_string(setup.manifest()).unwrap();
+    let other = good.replace(r#""schema_version": 1"#, r#""schema_version": 2"#);
+    std::fs::write(setup.manifest(), other).unwrap();
+    setup.clapshim("refresh", &[]);
+    assert_eq!(std::fs::read_to_string(setup.manifest()).unwrap(), good);
 }

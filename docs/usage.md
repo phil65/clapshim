@@ -30,6 +30,9 @@ found on its own.
 4. A valid command is run by Python, either directly (only the function's module is imported and the
    function is called) or through the original entry point.
 
+If the manifest can't be read, for example because another version of clapshim has written it, the original
+script runs and a message names the `clapshim refresh` call that repairs it.
+
 `clapshim list --verbose` shows which way each subcommand takes, and why one is passed through:
 
 ```console

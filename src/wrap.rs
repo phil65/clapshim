@@ -311,7 +311,8 @@ fn state_of(target_path: &Path, backup_path: &Path) -> State {
     }
 }
 
-fn has_original(backup_path: &Path) -> bool {
+/// Whether the backup is there and isn't clapshim itself.
+pub fn has_original(backup_path: &Path) -> bool {
     backup_path.exists() && !is_shim(backup_path)
 }
 
@@ -469,6 +470,13 @@ fn absolute_python(python: &str) -> Result<String> {
     Ok(std::path::absolute(python)?.to_string_lossy().into_owned())
 }
 
+/// The recorded options in a manifest that another version of clapshim has written.
+fn wrap_options_of_other_schema(manifest_path: &Path) -> Option<WrapRecord> {
+    let text = std::fs::read_to_string(manifest_path).ok()?;
+    let mut manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
+    serde_json::from_value(manifest.get_mut("wrap_options")?.take()).ok()
+}
+
 /// Re-export the manifest of a wrapped command with the options it was wrapped with; the
 /// `no_direct` / `from_help` flags given here are added to them. A manifest made from the
 /// application isn't replaced with one made from the `--help` output, unless `from_help` is set.
@@ -480,11 +488,12 @@ pub fn refresh_command(
     from_help: bool,
 ) -> Result<(PathBuf, Manifest)> {
     let (path, dir) = locate_command(cmd_name, bin_dir)?;
-    let old = Manifest::load(&manifest_path_for(&dir, cmd_name)).ok();
-    let recorded = old
-        .as_ref()
-        .map(Manifest::recorded_wrap_options)
-        .unwrap_or_default();
+    let manifest_path = manifest_path_for(&dir, cmd_name);
+    let old = Manifest::load(&manifest_path).ok();
+    let recorded = match &old {
+        Some(old) => old.recorded_wrap_options(),
+        None => wrap_options_of_other_schema(&manifest_path).unwrap_or_default(),
+    };
     let is_file = |python: &&str| Path::new(python).is_file();
     let is_name = |python: &&str| Path::new(python).components().count() == 1;
     let recorded_python = recorded

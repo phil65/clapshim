@@ -325,8 +325,21 @@ fn run_multicall(prog: &str) -> ExitCode {
     match Manifest::load(&path) {
         Ok(manifest) => clapshim::dispatch_os_args(&manifest, &raw_args, Some(&bin_dir)),
         Err(err) => {
-            eprintln!("clapshim: failed to load {}: {err}", path.display());
-            ExitCode::from(1)
+            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+            let original = wrap::backup_path_for(&bin_dir, &name);
+            if !wrap::has_original(&original) {
+                eprintln!("clapshim: failed to load {}: {err}", path.display());
+                return ExitCode::from(1);
+            }
+            eprintln!(
+                "clapshim: failed to load {}: {err}; running the original script (repair it with \
+                 `clapshim refresh {name}`)",
+                path.display()
+            );
+            clapshim::exec::exec_original(&original, &name, &raw_args).unwrap_or_else(|err| {
+                eprintln!("clapshim: {err}");
+                ExitCode::from(1)
+            })
         }
     }
 }
