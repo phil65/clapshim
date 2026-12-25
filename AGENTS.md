@@ -32,6 +32,8 @@ Preview with `uvx zensical serve`. Links between README sections use the site's 
 - `src/wrap.rs` — `wrap` / `unwrap` / `refresh` / `list` / `completions` management commands.
   `wrap` records its options (`--app`, `--no-direct`, `--from-help`) in the manifest's
   `wrap_options`; `refresh` (also the background auto-refresh) reuses them.
+- `src/shebang.rs` — the first line of a script: its Python (also after `env` or in the `/bin/sh` form of
+  `uv` / `pip`) and Python's options, which the manifest keeps in `python_options`.
 - `src/codegen.rs` — `compile` standalone Rust project emitter (`include_str!`). The generated crate
   depends on the generator's own `clapshim` version and reads `args_os()` (`dispatch_os_args`).
 - `src/main.rs` — `argv[0]` multicall router + management CLI.

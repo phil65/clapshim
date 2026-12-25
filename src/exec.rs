@@ -193,7 +193,8 @@ pub fn exec_passthrough<S: AsRef<OsStr>>(manifest: &Manifest, raw_args: &[S]) ->
         )));
     }
     let mut cmd = ProcessCommand::new(&manifest.python);
-    cmd.arg("-c")
+    cmd.args(&manifest.python_options)
+        .arg("-c")
         .arg(PASSTHROUGH_SNIPPET)
         .arg(&manifest.entrypoint.module)
         .arg(&manifest.entrypoint.attr)
@@ -245,7 +246,8 @@ pub fn exec_direct<S: AsRef<OsStr>>(
         return exec_passthrough(manifest, raw_args);
     }
     let mut cmd = ProcessCommand::new(&manifest.python);
-    cmd.arg("-c")
+    cmd.args(&manifest.python_options)
+        .arg("-c")
         .arg(DIRECT_DISPATCH_SNIPPET)
         .arg(module)
         .arg(qualname)

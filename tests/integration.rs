@@ -264,6 +264,7 @@ fn build_test_manifest(py_dir: &Path, mod_path: &Path) -> Manifest {
         name: "mytool".to_string(),
         version: Some("2.3.4".to_string()),
         python: "python3".to_string(),
+        python_options: Vec::new(),
         original_script: None,
         wrap_options: None,
         entrypoint: Entrypoint {

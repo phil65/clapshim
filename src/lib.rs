@@ -4,6 +4,7 @@ pub mod codegen;
 pub mod exec;
 pub mod manifest;
 pub mod scan;
+pub mod shebang;
 pub mod wrap;
 
 use std::path::Path;

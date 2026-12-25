@@ -7,6 +7,7 @@ use clap_complete::Shell;
 
 use crate::builder;
 use crate::manifest::{Error, Manifest, Result, WrapRecord, manifest_path_for};
+use crate::shebang::{self, Python};
 
 const ORIG_SUFFIX: &str = ".clapshim-orig";
 
@@ -39,39 +40,15 @@ pub fn find_command_in_path(cmd_name: &str) -> Result<PathBuf> {
 /// Inspect a Python console script's shebang (or `#!/bin/sh` + `'''exec'` trampoline) to find
 /// the venv Python interpreter, falling back to `<bin_dir>/python` or `python3`.
 pub fn detect_python_for_script(script_path: &Path) -> String {
-    if let Ok(raw) = std::fs::read_to_string(script_path) {
-        let mut lines = raw.lines();
-        if let Some(first_line) = lines.next()
-            && let Some(shebang) = first_line.strip_prefix("#!")
-        {
-            let trimmed = shebang.trim();
-            let parts: Vec<&str> = trimmed.split_whitespace().collect();
-            let is_sh_trampoline = parts.first().is_some_and(|p| p.ends_with("/sh"));
-            if is_sh_trampoline {
-                // Handle `uv` / `pip` long-path trampoline: `'''exec' "/path/to/python" "$0" "$@"`
-                if let Some(second_line) = lines.next()
-                    && let Some(rest) = second_line.strip_prefix("'''exec'")
-                {
-                    let candidate = rest.trim().trim_start_matches('"');
-                    if let Some(end) = candidate.find('"') {
-                        let py = &candidate[..end];
-                        if Path::new(py).is_file() {
-                            return py.to_string();
-                        }
-                    }
-                }
-            } else if parts.len() == 1 && Path::new(parts[0]).is_file() {
-                return parts[0].to_string();
-            } else if parts.len() >= 2 && parts[0].ends_with("/env") {
-                // `env -S NAME=value python3 -u`, or another program: `env -S uv run --script`
-                let is_option = |word: &&&str| word.starts_with('-') || word.contains('=');
-                if let Some(program) = parts[1..].iter().find(|word| !is_option(word))
-                    && is_python(program)
-                {
-                    return (*program).to_string();
-                }
-            }
-        }
+    if let Some(python) = Python::of(script_path)
+        && python.exists()
+    {
+        return python.path;
+    }
+    if let Some(path) = shebang::single_program(script_path)
+        && Path::new(&path).is_file()
+    {
+        return path; // a Python with another name
     }
     if let Some(bin_dir) = script_path.parent() {
         for name in ["python", "python3", "python.exe"] {
@@ -82,12 +59,6 @@ pub fn detect_python_for_script(script_path: &Path) -> String {
         }
     }
     "python3".to_string()
-}
-
-/// Whether a program is a Python interpreter, by its name: `python3.14`, `/opt/bin/pypy3`
-fn is_python(program: &str) -> bool {
-    let name = Path::new(program).file_name().and_then(|n| n.to_str());
-    name.is_some_and(|name| name.starts_with("python") || name.starts_with("pypy"))
 }
 
 fn find_sibling_clinspector_site_packages() -> Option<PathBuf> {
@@ -428,6 +399,9 @@ fn wrap_and_check(
     check(&manifest)?;
     // Record backup script path so `--from-help` / opaque scripts can still exec via passthrough.
     manifest.original_script = Some(backup_path.to_string_lossy().into_owned());
+    manifest.python_options = Python::of(source_script)
+        .map(|python| python.options)
+        .unwrap_or_default();
     manifest.wrap_options = Some(WrapRecord {
         app: opts.app_spec.map(ToString::to_string),
         no_direct: !opts.allow_direct,

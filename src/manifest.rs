@@ -30,6 +30,9 @@ pub struct Manifest {
     #[serde(default)]
     pub version: Option<String>,
     pub python: String,
+    /// Options for `python` from the first line of the original script (`-sP`, `-u`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub python_options: Vec<String>,
     #[serde(default)]
     pub original_script: Option<String>,
     pub entrypoint: Entrypoint,
