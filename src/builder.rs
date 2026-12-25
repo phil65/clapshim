@@ -526,10 +526,13 @@ fn extract_param_value(param: &ParamSpec, id: &str, matches: &ArgMatches) -> Val
         if let Some(list) = items {
             return Value::Array(list);
         }
-        return param
-            .default
-            .clone()
-            .unwrap_or_else(|| Value::Array(Vec::new()));
+        // An option for two values that wasn't given is None in Click, not an empty list
+        let is_fixed = !param.multiple && matches!(&param.nargs, Some(Nargs::Int(n)) if *n > 1);
+        let unset = match is_fixed {
+            true => Value::Null,
+            false => Value::Array(Vec::new()),
+        };
+        return param.default.clone().unwrap_or(unset);
     }
 
     match vt {

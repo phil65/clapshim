@@ -63,21 +63,47 @@ def _load_app():
     except Exception:
         return None
 
-def _function_default(func, name, fallback):
-    try:
-        default = inspect.signature(func).parameters[name].default
-    except (KeyError, TypeError, ValueError):
-        return fallback
-    if type(default).__module__ == "typer.models":  # `tags = typer.Option(None)`
-        default = default.default
-    return fallback if default in (inspect.Parameter.empty, ...) else default
-
 def _is_from(obj, *frameworks):
     return any(cls.__module__.partition(".")[0] in frameworks for cls in type(obj).__mro__)
 
+def _run_program():
+    raise SystemExit(_load(app_module, app_attr)())
+
+def _value_if_not_given(func, name, fallback):
+    """The value of a flag or list that wasn't given; if only the program knows it, it runs"""
+    try:
+        param = inspect.signature(func, eval_str=True).parameters[name]
+    except Exception:
+        _run_program()
+    default = param.default
+    options = [default, *getattr(param.annotation, "__metadata__", ())]
+    options = [obj for obj in options if type(obj).__module__ == "typer.models"]
+    if options and default is options[0]:  # `tags = typer.Option(None)`
+        default = default.default
+    is_missing = default is inspect.Parameter.empty
+    # Typer calls a function given as the default, and converts what it returns
+    if default is ... or callable(default) and not is_missing or options and is_missing:
+        _run_program()
+    if options:
+        return default
+    # Click passes its own value (`()`), whatever default the function has. Typer passes that
+    # default, and needs an annotation for a list.
+    is_empty = is_missing or default is not None and not default
+    if isinstance(fallback, list) and (is_empty or param.annotation is inspect.Parameter.empty):
+        return fallback
+    if any(cls.__module__ == "typer.main" for cls in type(_load_app()).__mro__):
+        return fallback if is_missing else default
+    _run_program()
+
 def _run_cyclopts_app():
-    if "cyclopts" not in sys.modules and importlib.util.find_spec("cyclopts") is None:
-        return
+    if "cyclopts" not in sys.modules:
+        # A module with commands of Typer or Click: loading the whole application takes time
+        typer = sys.modules.get("typer", object())
+        values = [*getattr(func, "__globals__", {}).values()]
+        if any(value is typer or _is_from(value, "typer", "click") for value in values):
+            return
+        if importlib.util.find_spec("cyclopts") is None:
+            return
     app = _load_app()
     if app is not None and "cyclopts" in sys.modules and not _is_from(app, "typer", "click"):
         raise SystemExit(app())
@@ -138,8 +164,8 @@ for k, tag in coercions.items():
 
 func = _load(mod_name, qualname)
 for k, tag in coercions.items():
-    if tag == "default":
-        kwargs[k] = _function_default(func, k, kwargs[k])
+    if tag == "default" and app_module:
+        kwargs[k] = _value_if_not_given(func, k, kwargs[k])
 _run_cyclopts_app()
 try:
     func(**kwargs)

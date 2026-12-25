@@ -38,12 +38,18 @@ import typer.core
 
 class Typer:
     rich_markup_mode = "rich"
+
+    def __call__(self):
+        import sys
+
+        print("app", sys.argv[1:])
 "#;
 
 const TYPER_MODELS: &str = r#"
 class OptionInfo:
-    def __init__(self, default):
+    def __init__(self, default=..., default_factory=None):
         self.default = default
+        self.default_factory = default_factory
 "#;
 
 const TYPER_RICH: &str = r#"
@@ -67,8 +73,17 @@ class App:
         return 3
 "#;
 
+const CLICK: &str = r#"
+class Group:
+    def __call__(self):
+        import sys
+
+        print("app", sys.argv[1:])
+"#;
+
 const DEMO: &str = r#"
 import sys
+from typing import Annotated
 
 import typer.main
 import typer.models
@@ -110,8 +125,22 @@ def import_argv():
     print(ARGV)
 
 
-def edit(draft=None, on=None, tags=None, more=typer.models.OptionInfo(None), files=()):
+def edit(
+    draft: bool | None = None,
+    on: bool | None = None,
+    tags: list | None = None,
+    more=typer.models.OptionInfo(None),
+    files: list = (),
+):
     print([draft, on, tags, more, list(files)])
+
+
+def called(on=typer.models.OptionInfo(lambda: False), tags=()):
+    print("direct", on)
+
+
+def factory(on: Annotated[bool, typer.models.OptionInfo(default_factory=bool)], tags=()):
+    print("direct", on)
 
 
 def count(files):
@@ -140,6 +169,35 @@ def check():
     print("direct")
 "#;
 
+/// The functions can also be called from Python, so they have defaults of their own.
+const CLICK_DEMO: &str = r#"
+import click
+
+app = click.Group()
+
+
+def main():
+    return app()
+
+
+def lint(files=None, tags=("all",)):
+    print("direct", files, tags)
+
+
+def fix(files: list = None, tags: list = ("all",), size=(1, 2), on: bool = True):
+    print("direct", files, tags, size, on)
+"#;
+
+/// Commands of a program whose other modules take long to load
+const LAZY_DEMO: &str = r#"
+import typer.models
+
+def show(on: bool = typer.models.OptionInfo(None)):
+    import sys
+
+    print("direct", on, "lazy_app" in sys.modules)
+"#;
+
 struct Project {
     dir: TempDir,
 }
@@ -159,6 +217,13 @@ impl Project {
             ("cyclopts.py", CYCLOPTS),
             ("demo_mod.py", DEMO),
             ("cyclo_mod.py", CYCLO_DEMO),
+            ("click.py", CLICK),
+            ("click_mod.py", CLICK_DEMO),
+            ("lazy_mod.py", LAZY_DEMO),
+            (
+                "lazy_app.py",
+                "import typer.main\napp = typer.main.Typer()\n",
+            ),
         ] {
             let path = dir.path().join("py").join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -292,6 +357,73 @@ fn parameters_that_are_not_given_keep_the_default_of_the_function() {
         let out = project.run(&shim, args);
         assert_eq!(text(&out.stdout), expected, "{}", text(&out.stderr));
     }
+}
+
+#[test]
+fn only_the_program_calls_a_function_given_as_default() {
+    // Without this, the function itself was the value: a flag was always on.
+    let project = Project::new();
+    let params = json!([
+        {"name": "on", "opts": ["--on"], "secondary_opts": ["--no-on"], "is_flag": true},
+        {"name": "tags", "opts": ["--tag"], "multiple": true},
+    ]);
+    for function in ["called", "factory"] {
+        let shim = project.wrap("demo_mod", "app", function, params.clone());
+        for (args, expected) in [
+            (&["--tag", "a"][..], "app ['--tag', 'a']"),
+            (&["--no-on"], "direct False"),
+        ] {
+            let out = project.run(&shim, args);
+            assert_eq!(text(&out.stdout), expected, "{}", text(&out.stderr));
+        }
+    }
+}
+
+#[test]
+fn click_does_not_pass_the_default_of_the_function() {
+    // Click passes `()` for a list and its own default for a flag. Without this, `lint` got None
+    // and `fix` ("all",) and True.
+    let project = Project::new();
+    let params = json!([
+        {"name": "files", "opts": ["--file"], "multiple": true},
+        {"name": "tags", "opts": ["--tag"], "multiple": true},
+        {"name": "size", "opts": ["--size"], "nargs": 2},
+        {"name": "on", "opts": ["--on"], "is_flag": true},
+    ]);
+    for (function, count, args, expected) in [
+        ("lint", 2, &[][..], "direct [] []"),
+        ("lint", 2, &["--tag", "a"], "direct [] ['a']"),
+        // with annotations, it could also be a function for Typer
+        ("fix", 4, &["--size", "1", "2"], "app ['--size', '1', '2']"),
+    ] {
+        for app in ["app", "main"] {
+            let params = json!(params.as_array().unwrap()[..count]);
+            let shim = project.wrap("click_mod", app, function, params);
+            let out = project.run(&shim, args);
+            assert_eq!(text(&out.stdout), expected, "{}", text(&out.stderr));
+        }
+    }
+}
+
+#[test]
+fn a_typer_command_does_not_load_the_whole_application() {
+    // Without this, it did as soon as cyclopts was installed.
+    let project = Project::new();
+    let params = json!([{"name": "on", "opts": ["--on"], "is_flag": true}]);
+    let shim = project.wrap("lazy_mod", "app", "show", params);
+    let path = project.dir.path().join("share/clapshim/demo.json");
+    let manifest = std::fs::read_to_string(&path).unwrap();
+    let entrypoint = |module| format!(r#""entrypoint":{{"attr":"app","module":"{module}"}}"#);
+    let changed = manifest.replace(&entrypoint("lazy_mod"), &entrypoint("lazy_app"));
+    assert_ne!(changed, manifest);
+    std::fs::write(&path, changed).unwrap();
+    let out = project.run(&shim, &[]);
+    assert_eq!(
+        text(&out.stdout),
+        "direct None False",
+        "{}",
+        text(&out.stderr)
+    );
 }
 
 #[cfg(unix)]
