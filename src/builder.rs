@@ -4,6 +4,7 @@ use clap::{Arg, ArgAction, ArgMatches, Command, ValueHint};
 use serde_json::{Map, Number, Value};
 
 use crate::manifest::{CommandSpec, Manifest, Nargs, ParamSpec};
+use crate::scan::is_known_to_clap;
 
 const NEG_PREFIX: &str = "__clapshim_neg_";
 const DUP_SEP: &str = "__clapshim_dup_";
@@ -72,10 +73,14 @@ fn build_subcommand(spec: &CommandSpec, version: Option<&str>) -> Command {
     } else if spec.deprecated {
         cmd = cmd.about("[deprecated]".to_string());
     }
+    let mut after_help = other_options_help(spec);
     if let Some(epilog) = &spec.epilog
         && !epilog.is_empty()
     {
-        cmd = cmd.after_help(epilog.clone());
+        after_help.push(epilog.clone());
+    }
+    if !after_help.is_empty() {
+        cmd = cmd.after_help(after_help.join("\n\n"));
     }
     if spec.hidden {
         cmd = cmd.hide(true);
@@ -123,6 +128,28 @@ fn build_subcommand(spec: &CommandSpec, version: Option<&str>) -> Command {
     cmd
 }
 
+/// The options clap can't have (`-out`, `+w`), for the end of the help.
+fn other_options_help(spec: &CommandSpec) -> Vec<String> {
+    let is_option = |p: &&ParamSpec| p.param_type_name != "argument" && !p.opts.is_empty();
+    let lines: Vec<String> = spec
+        .params
+        .iter()
+        .filter(is_option)
+        .filter(|p| !p.hidden && !is_known_to_clap(p))
+        .map(|p| {
+            let names = [p.opts.join(", "), p.secondary_opts.join(", ")];
+            let names = names.join(" / ");
+            let names = names.trim_end_matches(" / ");
+            let help = p.help.as_deref().unwrap_or_default();
+            format!("  {names}  {help}").trim_end().to_string()
+        })
+        .collect();
+    match lines.is_empty() {
+        true => Vec::new(),
+        false => vec![format!("Other options:\n{}", lines.join("\n"))],
+    }
+}
+
 fn neg_arg_id(name: &str) -> String {
     format!("{NEG_PREFIX}{name}")
 }
@@ -156,6 +183,10 @@ fn apply_opt_flags(mut arg: Arg, opts: &[String]) -> Arg {
 fn build_args(param: &ParamSpec, id: &str) -> Vec<Arg> {
     let mut out = Vec::new();
     let is_positional = param.param_type_name == "argument" || param.opts.is_empty();
+    // Without a name, clap would take it for a positional argument
+    if !is_positional && !is_known_to_clap(param) {
+        return out;
+    }
 
     let mut arg = Arg::new(id.to_string());
     if !is_positional {

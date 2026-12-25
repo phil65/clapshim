@@ -437,3 +437,29 @@ fn arguments_for_another_program_are_forwarded() {
     let option = json!([{"name": "cmd", "opts": ["--cmd"], "nargs": "..."}]);
     Program::new(passthrough(option)).assert_passed(&[&["--cmd", "ls", "--help"]]);
 }
+
+#[test]
+fn options_with_unusual_names_are_no_positional_arguments() {
+    // Failed before the fix: clap has no `-out` or `+w`, so the options became positional:
+    // `convert a.txt b.txt` ran with out=b.txt, and `convert a.txt -out c.txt` was an error.
+    let files = json!({"name": "files", "param_type_name": "argument", "nargs": -1});
+    let out = json!({"name": "out", "opts": ["-out"], "nargs": 1, "help": "Target"});
+    let demo = Program::new(direct(json!([files, out])));
+    demo.assert_passed(&[
+        &["a.txt", "b.txt"],
+        &["a.txt", "-out", "c.txt"],
+        &["-ou", "c.txt"],
+    ]);
+    demo.assert_rejected(&[&["--typo"]]);
+    let help = String::from_utf8(demo.output(&["-h"], &[]).stdout).unwrap();
+    assert!(help.contains("Usage: demo [files]...\n"), "{help}");
+    assert!(help.contains("Other options:\n  -out  Target"), "{help}");
+
+    let demo = Program::new(direct(json!([
+        {"name": "write", "opts": ["+w"], "secondary_opts": ["-w"], "is_flag": true},
+        // the second name isn't usual
+        {"name": "all", "opts": ["--all"], "secondary_opts": ["-no-all"], "is_flag": true},
+    ])));
+    demo.assert_passed(&[&[], &["+w"], &["-w"], &["--all"], &["-no-all"]]);
+    demo.assert_rejected(&[&["typo"]]);
+}

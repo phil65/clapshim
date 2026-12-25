@@ -65,7 +65,7 @@ impl<'a> Scan<'a> {
                     self.next += 1;
                     self.word(word)?;
                 }
-            } else if is_option(token) {
+            } else if is_option(token) || has_unusual_prefix(self.command, token) {
                 self.options_after_words |= self.words > 0;
                 self.option(token)?;
             } else if let Some(sub) = self.command.subcommands.get(token) {
@@ -81,6 +81,10 @@ impl<'a> Scan<'a> {
     }
 
     fn option(&mut self, token: &str) -> Step {
+        // `-o` and `-out` can be this option, a shortened one or a group of flags
+        if has_unusual_option(self.command) && !token.starts_with("--") && token != "-h" {
+            return for_python(format!("'{token}' can be an option clap doesn't know"));
+        }
         if !token.starts_with("--") {
             return self.short_options(token);
         }
@@ -126,6 +130,9 @@ impl<'a> Scan<'a> {
     }
 
     fn found(&mut self, param: &'a ParamSpec) -> Step {
+        if !is_known_to_clap(param) {
+            return for_python(format!("clap doesn't know the option '{}'", param.name));
+        }
         // The framework runs these first, whatever else is missing or wrong
         if param.is_eager || is_version(param) {
             return for_python(format!("option '{}' comes before the others", param.name));
@@ -195,6 +202,9 @@ impl<'a> Scan<'a> {
 
     /// All arguments are read, and there was nothing special.
     fn finish(&self) -> Step {
+        if has_unusual_option(self.command) {
+            return for_python("the command has options clap doesn't know");
+        }
         // argparse and Click programs can do something without a command, or print their help
         let words = positionals(self.command).count();
         if !self.command.subcommands.is_empty() && self.words <= words {
@@ -323,4 +333,29 @@ fn without_digit_separators(number: &str) -> Option<String> {
 /// `nargs=argparse.REMAINDER`
 fn takes_the_rest(param: &ParamSpec) -> bool {
     matches!(&param.nargs, Some(Nargs::Str(s)) if s == "...")
+}
+
+/// Whether clap can have an option with one of the main names of `param`: `--name` or `-n`, but
+/// not `-name` or `+n`.
+pub fn is_known_to_clap(param: &ParamSpec) -> bool {
+    param.opts.iter().any(|o| is_usual_name(o))
+        && (param.secondary_opts.is_empty()
+            || param.secondary_opts.iter().any(|o| is_usual_name(o)))
+}
+
+fn is_usual_name(name: &str) -> bool {
+    match name.strip_prefix("--") {
+        Some(long) => !long.is_empty(),
+        None => name.starts_with('-') && name.chars().count() == 2,
+    }
+}
+
+fn has_unusual_option(command: &CommandSpec) -> bool {
+    options(command).flat_map(names).any(|n| !is_usual_name(n))
+}
+
+fn has_unusual_prefix(command: &CommandSpec, token: &str) -> bool {
+    let first = |s: &str| s.chars().next().filter(|c| *c != '-');
+    let prefix = first(token);
+    prefix.is_some() && options(command).flat_map(names).any(|n| first(n) == prefix)
 }
