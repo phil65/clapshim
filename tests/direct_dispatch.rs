@@ -282,13 +282,20 @@ impl Project {
         shim
     }
 
-    /// Converts a value of the wrapped command, as the exporter writes it for `Path` and enums.
-    fn coerce(&self, name: &str, tag: &str) {
+    /// Changes the manifest of the wrapped program.
+    fn change(&self, change: impl FnOnce(&mut Value)) {
         let path = self.dir.path().join("share/clapshim/demo.json");
         let mut manifest: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        manifest["command"]["dispatch"]["coercions"][name] = json!(tag);
+        change(&mut manifest);
         std::fs::write(path, manifest.to_string()).unwrap();
+    }
+
+    /// Converts a value of the wrapped command, as the exporter writes it for `Path` and enums.
+    fn coerce(&self, name: &str, tag: &str) {
+        self.change(|manifest| {
+            manifest["command"]["dispatch"]["coercions"][name] = json!(tag);
+        });
     }
 
     fn python_path(&self) -> PathBuf {
@@ -502,6 +509,25 @@ fn the_program_converts_and_knows_its_defaults() {
     ] {
         let out = project.run(&shim, args);
         assert_eq!(text(&out.stdout), expected, "{}", text(&out.stderr));
+    }
+}
+
+#[test]
+fn a_module_that_needs_the_application_is_run_by_it() {
+    // Failed before the fix: "cannot import name 'build' from partially initialized module", as
+    // `circular_app` imports the commands at its end and they import from it.
+    let project = Project::new();
+    let app = "VERBOSE = 1\nfrom circular_cmds import build\n\n\ndef main():\n    build('app')\n";
+    let commands = "from circular_app import VERBOSE\n\n\ndef build(name):\n    print(name)\n";
+    std::fs::write(project.python_path().join("circular_app.py"), app).unwrap();
+    std::fs::write(project.python_path().join("circular_cmds.py"), commands).unwrap();
+    let params = json!([{"name": "name", "opts": ["--name"], "nargs": 1}]);
+    let shim = project.wrap("circular_app", "main", "build", params);
+    for module in ["circular_cmds", "missing"] {
+        project.change(|manifest| manifest["command"]["dispatch"]["module"] = json!(module));
+        let out = project.run(&shim, &["--name", "x"]);
+        assert_eq!(text(&out.stdout), "app", "{}", text(&out.stderr));
+        assert_eq!(out.status.code(), Some(0));
     }
 }
 

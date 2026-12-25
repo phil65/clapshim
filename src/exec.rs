@@ -167,7 +167,16 @@ def _exit_code(exc):
     rich_utils.rich_abort_error() if rich_utils else print("Aborted!", file=sys.stderr)
     return 1
 
-func = _load(mod_name, qualname)
+try:
+    func = _load(mod_name, qualname)
+except Exception:
+    if not app_module:
+        raise
+    func = None
+if func is None:
+    # The program imports the module of the application first, and this one can depend on that. If
+    # there's another reason, the program shows the error.
+    _run_program()
 _run_cyclopts_app()
 for k, tag in coercions.items():
     if k in kwargs:
