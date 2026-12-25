@@ -23,15 +23,25 @@ fn is_program_completion(manifest: &Manifest) -> bool {
         .as_deref()
         .and_then(Path::file_name)
         .map(|name| name.to_string_lossy().into_owned());
-    let called = called
-        .as_deref()
-        .map(|n| n.strip_suffix(".exe").unwrap_or(n));
+    let called = called.as_deref().map(without_exe);
     [Some(manifest.name.as_str()), called]
         .into_iter()
         .flatten()
         .map(completion_variable)
         .chain(["_ARGCOMPLETE".to_string()])
         .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// The name of a program without `.exe`, or `.EXE` from the `PATHEXT` of Windows.
+pub fn without_exe(name: &str) -> &str {
+    match name
+        .len()
+        .checked_sub(4)
+        .and_then(|at| name.split_at_checked(at))
+    {
+        Some((stem, ending)) if ending.eq_ignore_ascii_case(".exe") => stem,
+        _ => name,
+    }
 }
 
 /// `_MY_TOOL_COMPLETE` for `my-tool`
@@ -277,6 +287,16 @@ pub fn dispatch_manifest_with_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ending_of_a_windows_program_is_not_part_of_the_name() {
+        // Failed before the fix: Python's `shutil.which("demo")` returns `demo.EXE` on Windows
+        for name in ["demo", "demo.exe", "demo.EXE"] {
+            assert_eq!(without_exe(name), "demo");
+        }
+        assert_eq!(without_exe("äöü"), "äöü");
+        assert_eq!(without_exe("exe"), "exe");
+    }
 
     #[test]
     fn only_installed_manifests_are_refreshed() {
