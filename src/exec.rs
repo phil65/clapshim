@@ -268,7 +268,7 @@ fn run_or_exec(mut cmd: ProcessCommand) -> Result<ExitCode> {
     #[cfg(not(unix))]
     {
         let status = cmd.status()?;
-        let code = status.code().unwrap_or(1) as u8;
-        Ok(ExitCode::from(code))
+        // `ExitCode` only has 8 bits: 256 would be a success
+        std::process::exit(status.code().unwrap_or(1))
     }
 }

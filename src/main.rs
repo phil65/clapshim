@@ -149,12 +149,7 @@ fn invoked_name() -> Option<String> {
 
 fn command_name(path: &Path) -> Option<String> {
     let file_name = path.file_name()?.to_string_lossy();
-    Some(
-        file_name
-            .strip_suffix(".exe")
-            .unwrap_or(&file_name)
-            .to_string(),
-    )
+    Some(clapshim::without_exe(&file_name).to_string())
 }
 
 fn resolve_bin_dir(explicit: Option<&Path>) -> PathBuf {

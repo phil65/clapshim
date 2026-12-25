@@ -14,21 +14,24 @@ pub fn backup_path_for(bin_dir: &Path, cmd_name: &str) -> PathBuf {
     bin_dir.join(format!(".{cmd_name}{ORIG_SUFFIX}"))
 }
 
+/// The path of a command in a folder. On Windows (`has_ending`) it's `demo.exe`, also if there's a
+/// file `demo` next to it, which Windows doesn't start.
+fn command_in(dir: &Path, cmd_name: &str, has_ending: bool) -> PathBuf {
+    let exe = dir.join(format!("{cmd_name}.exe"));
+    if has_ending && exe.symlink_metadata().is_ok() {
+        return exe;
+    }
+    dir.join(cmd_name)
+}
+
 /// Locate the executable `<cmd_name>` on `PATH` (or inside an explicit `bin_dir`).
 pub fn find_command_in_path(cmd_name: &str) -> Result<PathBuf> {
     let path_var = std::env::var_os("PATH")
         .ok_or_else(|| Error::Message("PATH environment variable is not set".to_string()))?;
     for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(cmd_name);
+        let candidate = command_in(&dir, cmd_name, cfg!(windows));
         if candidate.exists() {
             return Ok(candidate);
-        }
-        #[cfg(windows)]
-        {
-            let exe = dir.join(format!("{cmd_name}.exe"));
-            if exe.exists() {
-                return Ok(exe);
-            }
         }
     }
     Err(Error::Message(format!(
@@ -306,7 +309,7 @@ pub struct WrapOptions<'a> {
 /// The path of a command and its folder. They are absolute, because the manifest records them.
 fn locate_command(cmd_name: &str, bin_dir: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
     let path = match bin_dir {
-        Some(dir) => dir.join(cmd_name),
+        Some(dir) => command_in(dir, cmd_name, cfg!(windows)),
         None => find_command_in_path(cmd_name)?,
     };
     let path = std::path::absolute(path)?;
@@ -732,7 +735,7 @@ pub fn doctor(bin_dir: &Path) -> Result<Vec<DoctorEntry>> {
                 continue;
             }
         };
-        let cmd_path = bin_dir.join(&manifest.name);
+        let cmd_path = command_in(bin_dir, &manifest.name, cfg!(windows));
         if cmd_path.symlink_metadata().is_err() {
             issues.push(format!("missing shim binary at {}", cmd_path.display()));
         }
@@ -829,7 +832,7 @@ pub fn bench_command(
     args: &[String],
 ) -> Result<BenchResult> {
     let target_path = if let Some(dir) = bin_dir {
-        dir.join(cmd_name)
+        command_in(dir, cmd_name, cfg!(windows))
     } else {
         find_command_in_path(cmd_name)?
     };
@@ -862,6 +865,18 @@ pub fn bench_command(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn finds_the_exe_file_of_a_command() {
+        // Failed before the fix: `refresh` and `--bin-dir` used `demo`, so `demo.exe` stayed as it was
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        assert_eq!(command_in(dir, "demo", true), dir.join("demo"));
+        std::fs::write(dir.join("demo.exe"), "").unwrap();
+        std::fs::write(dir.join("demo"), "").unwrap();
+        assert_eq!(command_in(dir, "demo", true), dir.join("demo.exe"));
+        assert_eq!(command_in(dir, "demo", false), dir.join("demo"));
+    }
 
     #[test]
     fn detects_uv_tool_share_path_and_sh_trampoline() {
