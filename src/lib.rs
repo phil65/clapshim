@@ -165,7 +165,7 @@ pub fn dispatch_manifest_with_dir(
             false,
         ) => {
             let kwargs = builder::extract_kwargs(leaf_spec, leaf_matches);
-            exec::exec_direct(manifest, module, qualname, &kwargs, coercions)
+            exec::exec_direct(manifest, raw_args, module, qualname, &kwargs, coercions)
         }
         _ => exec::exec_passthrough(manifest, raw_args),
     };
