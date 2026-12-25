@@ -288,17 +288,23 @@ pub struct WrapOptions<'a> {
     pub force: bool,
 }
 
+/// The path of a command and its folder. They are absolute, because the manifest records them.
+fn locate_command(cmd_name: &str, bin_dir: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
+    let path = match bin_dir {
+        Some(dir) => dir.join(cmd_name),
+        None => find_command_in_path(cmd_name)?,
+    };
+    let path = std::path::absolute(path)?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| Error::Message(format!("invalid command path: {}", path.display())))?
+        .to_path_buf();
+    Ok((path, dir))
+}
+
 /// Wrap an installed Python CLI `<cmd_name>` with a native `clapshim` symlink.
 pub fn wrap_command(opts: WrapOptions<'_>) -> Result<(PathBuf, Manifest)> {
-    let target_path = if let Some(dir) = opts.bin_dir {
-        dir.join(opts.cmd_name)
-    } else {
-        find_command_in_path(opts.cmd_name)?
-    };
-    let bin_dir = target_path
-        .parent()
-        .ok_or_else(|| Error::Message(format!("invalid command path: {}", target_path.display())))?
-        .to_path_buf();
+    let (target_path, bin_dir) = locate_command(opts.cmd_name, opts.bin_dir)?;
 
     let backup_path = backup_path_for(&bin_dir, opts.cmd_name);
     let already_wrapped = backup_path.exists();
@@ -365,20 +371,13 @@ pub fn refresh_command(
     no_direct: bool,
     from_help: bool,
 ) -> Result<(PathBuf, Manifest)> {
-    let target_path = if let Some(dir) = bin_dir {
-        dir.join(cmd_name)
-    } else {
-        find_command_in_path(cmd_name)?
-    };
-    let dir = target_path.parent().ok_or_else(|| {
-        Error::Message(format!("invalid command path: {}", target_path.display()))
-    })?;
-    let recorded = Manifest::load(&manifest_path_for(dir, cmd_name))
+    let (_, dir) = locate_command(cmd_name, bin_dir)?;
+    let recorded = Manifest::load(&manifest_path_for(&dir, cmd_name))
         .map(|m| m.recorded_wrap_options())
         .unwrap_or_default();
     wrap_command(WrapOptions {
         cmd_name,
-        bin_dir: Some(dir),
+        bin_dir: Some(&dir),
         python,
         app_spec: recorded.app.as_deref(),
         allow_direct: !(no_direct || recorded.no_direct),
@@ -401,15 +400,8 @@ fn install_shim_link(shim_exe: &Path, target_path: &Path) -> Result<()> {
 
 /// Restore the original Python CLI script and remove the `clapshim` manifest.
 pub fn unwrap_command(cmd_name: &str, bin_dir: Option<&Path>) -> Result<PathBuf> {
-    let target_path = if let Some(dir) = bin_dir {
-        dir.join(cmd_name)
-    } else {
-        find_command_in_path(cmd_name)?
-    };
-    let dir = target_path.parent().ok_or_else(|| {
-        Error::Message(format!("invalid command path: {}", target_path.display()))
-    })?;
-    let backup_path = backup_path_for(dir, cmd_name);
+    let (target_path, dir) = locate_command(cmd_name, bin_dir)?;
+    let backup_path = backup_path_for(&dir, cmd_name);
     if !backup_path.exists() {
         return Err(Error::Message(format!(
             "'{}' does not appear to be wrapped (missing {})",
@@ -421,7 +413,7 @@ pub fn unwrap_command(cmd_name: &str, bin_dir: Option<&Path>) -> Result<PathBuf>
         std::fs::remove_file(&target_path)?;
     }
     std::fs::rename(&backup_path, &target_path)?;
-    let manifest_path = manifest_path_for(dir, cmd_name);
+    let manifest_path = manifest_path_for(&dir, cmd_name);
     if manifest_path.exists() {
         let _ = std::fs::remove_file(&manifest_path);
     }
