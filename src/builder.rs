@@ -240,7 +240,7 @@ fn configure_value_arg(mut arg: Arg, param: &ParamSpec) -> Arg {
                 arg = arg.num_args(*n as usize);
             }
             Nargs::Str(s) => match s.as_str() {
-                "*" => arg = arg.num_args(0..),
+                "*" | "..." => arg = arg.num_args(0..),
                 "+" => arg = arg.num_args(1..),
                 "?" => arg = arg.num_args(0..=1),
                 _ => {}

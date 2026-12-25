@@ -145,6 +145,9 @@ impl<'a> Scan<'a> {
             // an argparse action of the program without values
             return for_python(format!("the program itself handles '{}'", param.name));
         }
+        if takes_the_rest(param) {
+            return for_python(format!("'{}' takes all other arguments", param.name));
+        }
         let args = self.args;
         let mut count = 0;
         while let Some(value) = args.get(self.next).filter(|_| count < max) {
@@ -167,6 +170,16 @@ impl<'a> Scan<'a> {
         let params: Vec<&ParamSpec> = positionals(self.command).collect();
         if params.is_empty() {
             return FOR_CLAP; // an unknown command or an argument too many
+        }
+        if let Some(index) = params.iter().position(|p| takes_the_rest(p)) {
+            let before: usize = params[..index].iter().map(|p| value_range(p).0).sum();
+            // the rest starts after the last one before it, `ls` in `run ls --help`
+            if self.words >= before {
+                return for_python(format!(
+                    "'{}' takes all other arguments",
+                    params[index].name
+                ));
+            }
         }
         if self.options_after_words && params.iter().any(|p| value_range(p) != (1, 1)) {
             return for_python("arguments on both sides of an option");
@@ -305,4 +318,9 @@ fn without_digit_separators(number: &str) -> Option<String> {
     let is_digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
     let valid = |w: &[&str]| is_digit(w[0].chars().last()) && is_digit(w[1].chars().next());
     parts.windows(2).all(valid).then(|| parts.concat())
+}
+
+/// `nargs=argparse.REMAINDER`
+fn takes_the_rest(param: &ParamSpec) -> bool {
+    matches!(&param.nargs, Some(Nargs::Str(s)) if s == "...")
 }

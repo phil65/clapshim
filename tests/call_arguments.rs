@@ -409,3 +409,31 @@ fn environment_variables_are_read_by_the_program() {
     );
     demo.assert_rejected(&[&["run"]]);
 }
+
+#[test]
+fn arguments_for_another_program_are_forwarded() {
+    // Failed before the fix: `argparse.REMAINDER` took one value, options among the arguments
+    // were an error, and `--help` printed the help of the wrong program.
+    let demo = Program::new(group(
+        json!([]),
+        json!({"run": {"name": "run", "has_callback": true, "params": [
+            {"name": "verbose", "opts": ["-v"], "is_flag": true},
+            {"name": "prog", "param_type_name": "argument", "nargs": 1, "required": true},
+            {"name": "rest", "param_type_name": "argument", "nargs": "...", "required": true},
+        ]}}),
+    ));
+    demo.assert_passed(&[
+        &["run", "ls"],
+        &["run", "ls", "-l"],
+        &["run", "ls", "a", "b"],
+        &["run", "ls", "--help"],
+        &["run", "-v", "ls", "a", "--help"],
+        &["run", "--", "ls", "-l"],
+    ]);
+    demo.assert_rejected(&[&["run"], &["run", "-x", "ls"]]);
+    assert_eq!(demo.call(&["run", "--help"]), "help");
+    assert_eq!(demo.call(&["run", "-v", "--help", "ls"]), "help");
+
+    let option = json!([{"name": "cmd", "opts": ["--cmd"], "nargs": "..."}]);
+    Program::new(passthrough(option)).assert_passed(&[&["--cmd", "ls", "--help"]]);
+}
