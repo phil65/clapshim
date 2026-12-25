@@ -11,6 +11,31 @@ use clap_complete::{CompleteEnv, Shell};
 
 use crate::manifest::{DispatchSpec, Manifest};
 
+/// Whether the call comes from a completion script the program has generated itself: Click and Typer
+/// set `_NAME_COMPLETE`, argcomplete `_ARGCOMPLETE`. NAME is the name the program is called by,
+/// which is another one for a link.
+fn is_program_completion(manifest: &Manifest) -> bool {
+    let program = std::env::args_os().next().map(std::path::PathBuf::from);
+    let called = program
+        .as_deref()
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().into_owned());
+    let called = called
+        .as_deref()
+        .map(|n| n.strip_suffix(".exe").unwrap_or(n));
+    [Some(manifest.name.as_str()), called]
+        .into_iter()
+        .flatten()
+        .map(completion_variable)
+        .chain(["_ARGCOMPLETE".to_string()])
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// `_MY_TOOL_COMPLETE` for `my-tool`
+fn completion_variable(name: &str) -> String {
+    format!("_{}_COMPLETE", name.replace(['-', '.'], "_").to_uppercase())
+}
+
 fn detect_shell(explicit: Option<&str>) -> Shell {
     let raw = explicit
         .map(ToString::to_string)
@@ -92,6 +117,17 @@ pub fn dispatch_manifest_with_dir(
     raw_args: &[String],
     bin_dir: Option<&Path>,
 ) -> ExitCode {
+    // 0. The completion scripts of Click, Typer and argcomplete expect answers of the program
+    if is_program_completion(manifest) {
+        return match exec::exec_passthrough(manifest, raw_args) {
+            Ok(code) => code,
+            Err(err) => {
+                eprintln!("clapshim: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
     // 1. Dynamic Rust completions (`COMPLETE=<shell> <cmd>`) — ~2 ms, zero Python!
     if std::env::var_os("COMPLETE").is_some() {
         let mut os_args: Vec<std::ffi::OsString> = Vec::with_capacity(raw_args.len() + 1);
