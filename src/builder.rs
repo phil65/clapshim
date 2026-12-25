@@ -114,6 +114,10 @@ fn build_subcommand(spec: &CommandSpec, version: Option<&str>) -> Command {
         if !spec.has_callback {
             cmd = cmd.subcommand_required(true).arg_required_else_help(true);
         }
+        // clap's own `help` command would hide the program's (Cleo always has one)
+        if spec.subcommands.contains_key("help") {
+            cmd = cmd.disable_help_subcommand(true);
+        }
     }
 
     cmd

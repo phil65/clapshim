@@ -84,6 +84,21 @@ def direct(**kwargs):
         }
     }
 
+    fn completions(&self, shell: &str) -> String {
+        let out = Command::new(clapshim_bin())
+            .arg("completions")
+            .arg(self.dir.path().join("demo.json"))
+            .arg(shell)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
     fn assert_rejected(&self, calls: &[&[&str]]) {
         for args in calls {
             assert_eq!(self.call(args), "rejected", "{args:?}");
@@ -112,4 +127,23 @@ fn subcommands_are_called_by_the_name_they_are_registered_with() {
     ));
     demo.assert_passed(&[&["ls"]]);
     demo.assert_rejected(&[&["list-items"]]);
+}
+
+#[test]
+fn a_help_command_of_the_program_replaces_the_one_of_clap() {
+    // Failed before the fix: clap's `help` command answered `demo help`, `--help` listed both,
+    // and the bash completions panicked.
+    let demo = Program::new(group(
+        json!([]),
+        json!({
+            "help": {"name": "help", "description": "Own help", "has_callback": true,
+                     "params": [{"name": "topic", "opts": ["--topic"]}]},
+            "run": {"name": "run", "has_callback": true, "params": []},
+        }),
+    ));
+    demo.assert_passed(&[&["help"], &["help", "--topic", "x"]]);
+    let help = String::from_utf8(demo.output(&["--help"], &[]).stdout).unwrap();
+    assert_eq!(help.matches("\n  help ").count(), 1, "{help}");
+    let bash = demo.completions("bash");
+    assert!(bash.contains("--topic"), "{bash}");
 }
