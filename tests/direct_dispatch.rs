@@ -82,6 +82,7 @@ class Group:
 "#;
 
 const DEMO: &str = r#"
+import enum
 import os
 import sys
 from pathlib import Path
@@ -166,6 +167,20 @@ def pack(
     print("direct", root.name, day, tags, level)
 
 
+class Color(enum.Enum):
+    RED = "red"
+
+
+def check(
+    color: Color = "RED",
+    nums: list[int] = ["1", "2"],
+    mode: str = "FAST",
+    level: int = int(os.environ.get("DEMO_LEVEL", "5")),
+    some: list[int] | None = None,
+):
+    print("direct", color, nums, mode, level, some)
+
+
 def convert(root: Path = os.environ.get("DEMO_ROOT", "."), size: float = 1):
     print("direct", repr(root), size)
 "#;
@@ -205,6 +220,10 @@ def fix(files: list = None, tags: list = ("all",), size=(1, 2), on: bool = True)
 
 def show(day, n=1):
     print("direct", day, n)
+
+
+def build(output=False, files="out.txt"):
+    print("direct", output, files)
 "#;
 
 /// Commands of a program whose other modules take long to load
@@ -508,6 +527,74 @@ fn the_program_converts_and_knows_its_defaults() {
         (&["--day", "x", "-n", "2"], "direct x 2"),
     ] {
         let out = project.run(&shim, args);
+        assert_eq!(text(&out.stdout), expected, "{}", text(&out.stderr));
+    }
+}
+
+#[test]
+fn the_program_checks_and_changes_defaults() {
+    // Failed before the fix: a traceback for `RED`, ['1', '2'] and `FAST` as they are in the
+    // function, 5 as in the manifest, and [] instead of None.
+    let project = Project::new();
+    let color = json!({"name": "color", "opts": ["--color"], "default": "red",
+        "choices": ["red"], "case_sensitive": false});
+    let nums = json!({"name": "nums", "opts": ["--num"], "type": "int", "multiple": true,
+        "default": [1, 2]});
+    let mode = json!({"name": "mode", "opts": ["--mode"], "default": "fast",
+        "choices": ["fast", "slow"], "case_sensitive": false});
+    let level = json!({"name": "level", "opts": ["--level"], "type": "int", "default": 5,
+        "min": 0, "max": 10, "clamp": true});
+    let some = json!({"name": "some", "opts": ["--some"], "type": "int", "multiple": true,
+        "min": 1, "max": 10, "clamp": true});
+    let given = [
+        "--color", "red", "--num", "3", "--mode", "slow", "--level", "4",
+    ];
+    let shim = project.wrap(
+        "demo_mod",
+        "app",
+        "check",
+        json!([color, nums, mode, level, some]),
+    );
+    project.coerce("color", "enum:demo_mod:Color");
+    for (omitted, expected) in [
+        (None, "direct Color.RED [3] slow 4 None"),
+        (Some("--level"), "direct Color.RED [3] slow 5 None"),
+        (Some("--color"), "app"),
+        (Some("--num"), "app"),
+        (Some("--mode"), "app"),
+    ] {
+        let args = given.chunks(2).filter(|pair| Some(pair[0]) != omitted);
+        let args = args.flatten().copied().collect::<Vec<_>>();
+        let out = project.run(&shim, &args);
+        let error = text(&out.stderr);
+        assert!(
+            text(&out.stdout).starts_with(expected),
+            "{omitted:?} {error}"
+        );
+    }
+    let mut command = project.command(&shim, &given[..6]);
+    let out = command.env("DEMO_LEVEL", "80").output().unwrap();
+    assert!(
+        text(&out.stdout).starts_with("app"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+#[test]
+fn defaults_that_click_does_not_use_are_no_error() {
+    // Failed before the fix: `Path(False)`, and a path for each letter of `out.txt`
+    let project = Project::new();
+    let params = json!([
+        {"name": "output", "opts": ["--output"], "type": "path", "default": "out"},
+        {"name": "files", "opts": ["--file"], "type": "path", "multiple": true},
+    ]);
+    let shim = project.wrap("click_mod", "app", "build", params);
+    project.coerce("output", "path");
+    project.coerce("files", "list:path");
+    for args in [&["--file", "x"][..], &["--output", "x"]] {
+        let out = project.run(&shim, args);
+        let expected = format!("app ['{}', 'x']", args[0]);
         assert_eq!(text(&out.stdout), expected, "{}", text(&out.stderr));
     }
 }

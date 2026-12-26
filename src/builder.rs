@@ -500,10 +500,14 @@ pub fn extract_kwargs(spec: &CommandSpec, matches: &ArgMatches) -> Map<String, V
     kwargs
 }
 
-/// The parameters that weren't given. Their default in the manifest is the one from the time of the
+/// The parameters that weren't given, and whether the framework checks their value (a range or
+/// choices: it can also change the value, to the bound or the declared spelling). Their default in the manifest is the one from the time of the
 /// export (`Path.cwd()`), and `null` can stand for `None`, `False` or an empty list: only the
-/// function knows. Clamped values are left out, because the function has the unchanged number.
-pub fn params_not_given(spec: &CommandSpec, matches: &ArgMatches) -> Vec<String> {
+/// function knows.
+pub fn params_not_given(spec: &CommandSpec, matches: &ArgMatches) -> Vec<(String, bool)> {
+    let is_checked = |param: &ParamSpec| {
+        param.choices.is_some() || param.min.is_some() || param.max.is_some() || param.clamp
+    };
     let from_user = [
         Some(ValueSource::CommandLine),
         Some(ValueSource::EnvVariable),
@@ -512,12 +516,12 @@ pub fn params_not_given(spec: &CommandSpec, matches: &ArgMatches) -> Vec<String>
     spec.params
         .iter()
         .zip(arg_ids(spec))
-        .filter(|(param, _)| param.expose_value && !param.clamp)
+        .filter(|(param, _)| param.expose_value)
         .filter(|(param, id)| {
             let has_negation = param.is_flag && !param.secondary_opts.is_empty();
             !is_given(id) && !(has_negation && is_given(&neg_arg_id(id)))
         })
-        .map(|(param, _)| param.name.clone())
+        .map(|(param, _)| (param.name.clone(), is_checked(param)))
         .collect()
 }
 
