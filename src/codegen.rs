@@ -10,6 +10,7 @@ pub fn generate_standalone_project(
     out_dir: &Path,
     compile: bool,
 ) -> Result<()> {
+    crate::escape::check_name(manifest)?; // it's written to Cargo.toml without escapes
     std::fs::create_dir_all(out_dir.join("src"))?;
 
     let manifest_json = serde_json::to_string_pretty(manifest)?;

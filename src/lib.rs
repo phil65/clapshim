@@ -1,6 +1,8 @@
 pub mod builder;
 mod cleo;
 pub mod codegen;
+mod env_defaults;
+pub mod escape;
 pub mod exec;
 pub mod manifest;
 pub mod scan;
@@ -181,11 +183,22 @@ pub fn dispatch_manifest_with_dir(
     }
 
     // 1. Dynamic Rust completions (`COMPLETE=<shell> <cmd>`) — ~2 ms, zero Python!
-    if std::env::var_os("COMPLETE").is_some() {
+    if let Some(shell) = std::env::var_os("COMPLETE") {
+        if let Err(err) = escape::check_name(manifest) {
+            eprintln!("clapshim: {err}");
+            return ExitCode::from(1);
+        }
+        // fish, zsh and elvish escape a word when they insert it
+        let shell = Path::new(&shell).file_stem().unwrap_or_default();
+        let has_escapes = ["fish", "zsh", "elvish"].iter().any(|name| shell == *name);
+        let command = || match has_escapes {
+            true => builder::build_command(manifest),
+            false => escape::command_for_shell(manifest, "bash"),
+        };
         let mut os_args: Vec<std::ffi::OsString> = Vec::with_capacity(raw_args.len() + 1);
         os_args.push(manifest.name.clone().into());
         os_args.extend(raw_args.iter().map(Into::into));
-        let handled = CompleteEnv::with_factory(|| builder::build_command(manifest))
+        let handled = CompleteEnv::with_factory(command)
             .try_complete(os_args, std::env::current_dir().ok().as_deref());
         match handled {
             Ok(true) => return ExitCode::SUCCESS,
@@ -200,8 +213,13 @@ pub fn dispatch_manifest_with_dir(
     // 2. Intercept Typer's `--show-completion [shell]` with fast native completions
     if raw_args.first().map(String::as_str) == Some("--show-completion") && raw_args.len() <= 2 {
         let shell = detect_shell(raw_args.get(1).map(String::as_str));
-        wrap::print_completions(manifest, shell);
-        return ExitCode::SUCCESS;
+        return match wrap::print_completions(manifest, shell) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("clapshim: {err}");
+                ExitCode::from(1)
+            }
+        };
     }
 
     // 3. Staleness check on watched Python source files (~50 us)
@@ -253,6 +271,8 @@ pub fn dispatch_manifest_with_dir(
 
     let force_passthrough = std::env::var_os("CLAPSHIM_PASSTHROUGH").is_some();
     let (leaf_spec, leaf_matches) = builder::resolve_matched(&manifest.command, &matches);
+    // Variables are for the program to read; its environment has them anyway
+    let force_passthrough = force_passthrough || builder::has_env_values(leaf_spec, leaf_matches);
 
     // Options sharing one parameter (Click feature switches) only pass through; older
     // clinspector versions marked such commands direct.
