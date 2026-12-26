@@ -32,9 +32,11 @@ fn write_program(path: &Path, text: &str) {
 }
 
 /// With `cp`, so that this process never has a program open for writing: another test that starts
-/// one at that moment would pass it on ("Text file busy").
+/// one at that moment would pass it on ("Text file busy"). `-f` replaces a copy that is read-only,
+/// as the programs of a shared build cache are.
 fn copy(from: &Path, to: &Path) {
-    let status = Command::new("cp").arg(from).arg(to).status().unwrap();
+    let mut cp = Command::new("cp");
+    let status = cp.arg("-f").arg(from).arg(to).status().unwrap();
     assert!(status.success());
 }
 
