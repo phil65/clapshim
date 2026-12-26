@@ -24,7 +24,8 @@ impl Program {
         let dir = TempDir::new().unwrap();
         std::fs::write(
             dir.path().join("prog_mod.py"),
-            r#"import json
+            r#"import inspect
+import json
 import sys
 
 
@@ -34,6 +35,13 @@ def main():
 
 def direct(**kwargs):
     print("direct", json.dumps(kwargs, sort_keys=True))
+
+
+# The commands of the tests have these parameters
+direct.__signature__ = inspect.Signature([
+    inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=default)
+    for name, default in {"debug": False, "verbose": False, "words": []}.items()
+])
 "#,
         )
         .unwrap();

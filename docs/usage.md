@@ -28,7 +28,9 @@ found on its own.
 3. `--help` and wrong arguments are answered without Python, also `--version` if the program has no such
    option itself.
 4. A valid command is run by Python, either directly (only the function's module is imported and the
-   function is called) or through the original entry point.
+   function is called) or through the original entry point. A default that is computed on import, like
+   `Path.cwd()`, is the one of the call. If only the framework knows a default, as with Click's options, the
+   call goes through the entry point.
 
 If the manifest can't be read, for example because another version of clapshim has written it, the original
 script runs and a message names the `clapshim refresh` call that repairs it.
