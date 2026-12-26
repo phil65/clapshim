@@ -82,7 +82,9 @@ class Group:
 "#;
 
 const DEMO: &str = r#"
+import os
 import sys
+from pathlib import Path
 from typing import Annotated
 
 import typer.main
@@ -153,6 +155,19 @@ def main():
 
 def plain(draft, on, tags, more, files):
     print([draft, on, tags, more, files])
+
+
+def pack(
+    root: Path = Path.cwd(),
+    day: str = typer.models.OptionInfo(os.environ.get("DEMO_DAY", "monday")),
+    tags: list[str] = [os.environ.get("DEMO_DAY", "monday")],
+    level: int | None = int(os.environ["DEMO_LEVEL"]) if "DEMO_LEVEL" in os.environ else None,
+):
+    print("direct", root.name, day, tags, level)
+
+
+def convert(root: Path = os.environ.get("DEMO_ROOT", "."), size: float = 1):
+    print("direct", repr(root), size)
 "#;
 
 const CYCLO_DEMO: &str = r#"
@@ -186,6 +201,10 @@ def lint(files=None, tags=("all",)):
 
 def fix(files: list = None, tags: list = ("all",), size=(1, 2), on: bool = True):
     print("direct", files, tags, size, on)
+
+
+def show(day, n=1):
+    print("direct", day, n)
 "#;
 
 /// Commands of a program whose other modules take long to load
@@ -263,16 +282,34 @@ impl Project {
         shim
     }
 
+    /// Changes the manifest of the wrapped program.
+    fn change(&self, change: impl FnOnce(&mut Value)) {
+        let path = self.dir.path().join("share/clapshim/demo.json");
+        let mut manifest: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        change(&mut manifest);
+        std::fs::write(path, manifest.to_string()).unwrap();
+    }
+
+    /// Converts a value of the wrapped command, as the exporter writes it for `Path` and enums.
+    fn coerce(&self, name: &str, tag: &str) {
+        self.change(|manifest| {
+            manifest["command"]["dispatch"]["coercions"][name] = json!(tag);
+        });
+    }
+
     fn python_path(&self) -> PathBuf {
         self.dir.path().join("py")
     }
 
+    fn command(&self, shim: &Path, args: &[&str]) -> Command {
+        let mut command = Command::new(shim);
+        command.env("PYTHONPATH", self.python_path()).args(args);
+        command
+    }
+
     fn run(&self, shim: &Path, args: &[&str]) -> Output {
-        Command::new(shim)
-            .env("PYTHONPATH", self.python_path())
-            .args(args)
-            .output()
-            .unwrap()
+        self.command(shim, args).output().unwrap()
     }
 }
 
@@ -402,6 +439,95 @@ fn click_does_not_pass_the_default_of_the_function() {
             let out = project.run(&shim, args);
             assert_eq!(text(&out.stdout), expected, "{}", text(&out.stderr));
         }
+    }
+}
+
+#[test]
+fn defaults_are_the_ones_of_the_call() {
+    // Failed before the fix: `Path.cwd()` was the folder in which `clapshim wrap` ran.
+    let project = Project::new();
+    let params = json!([
+        {"name": "root", "opts": ["--root"], "type": "path", "default": "/wrapped"},
+        {"name": "day", "opts": ["--day"], "default": "monday"},
+        {"name": "tags", "opts": ["--tag"], "multiple": true, "default": ["monday"]},
+        {"name": "level", "opts": ["--level"], "type": "int"},
+    ]);
+    let shim = project.wrap("demo_mod", "app", "pack", params);
+    project.coerce("root", "path");
+    let cwd = project.dir.path().join("here");
+    std::fs::create_dir_all(&cwd).unwrap();
+    for (args, env, expected) in [
+        (
+            &[][..],
+            ("DEMO_DAY", "monday"),
+            "direct here monday ['monday'] None",
+        ),
+        (
+            &[],
+            ("DEMO_DAY", "friday"),
+            "direct here friday ['friday'] None",
+        ),
+        (
+            &["--root", "x", "--day", "a", "--tag", "b"],
+            ("DEMO_DAY", "friday"),
+            "direct x a ['b'] None",
+        ),
+        // None at the time of the export: only the program knows the type
+        (&["--day", "a"], ("DEMO_LEVEL", "3"), "app ['--day', 'a']"),
+    ] {
+        let mut command = project.command(&shim, args);
+        let out = command.current_dir(&cwd).env(env.0, env.1).output();
+        let out = out.unwrap();
+        assert_eq!(text(&out.stdout), expected, "{}", text(&out.stderr));
+    }
+}
+
+#[test]
+fn the_program_converts_and_knows_its_defaults() {
+    let project = Project::new();
+    // Typer converts defaults, too. The manifest has them in the right form, unless they change.
+    let params = json!([
+        {"name": "root", "opts": ["--root"], "type": "path", "default": "."},
+        {"name": "size", "opts": ["--size"], "type": "float", "default": 1},
+    ]);
+    let shim = project.wrap("demo_mod", "app", "convert", params);
+    project.coerce("root", "path");
+    let path = if cfg!(windows) { "Windows" } else { "Posix" };
+    let expected = format!("direct {path}Path('.') 1.0");
+    let out = project.run(&shim, &[]);
+    assert_eq!(text(&out.stdout), expected, "{}", text(&out.stderr));
+    // The defaults of Click's options are not in the function
+    let params = json!([
+        {"name": "day", "opts": ["--day"], "default": "monday"},
+        {"name": "n", "opts": ["-n"], "type": "int", "default": 2},
+    ]);
+    let shim = project.wrap("click_mod", "app", "show", params);
+    for (args, expected) in [
+        (&["-n", "1"][..], "app ['-n', '1']"),
+        (&["--day", "x"], "app ['--day', 'x']"),
+        (&["--day", "x", "-n", "2"], "direct x 2"),
+    ] {
+        let out = project.run(&shim, args);
+        assert_eq!(text(&out.stdout), expected, "{}", text(&out.stderr));
+    }
+}
+
+#[test]
+fn a_module_that_needs_the_application_is_run_by_it() {
+    // Failed before the fix: "cannot import name 'build' from partially initialized module", as
+    // `circular_app` imports the commands at its end and they import from it.
+    let project = Project::new();
+    let app = "VERBOSE = 1\nfrom circular_cmds import build\n\n\ndef main():\n    build('app')\n";
+    let commands = "from circular_app import VERBOSE\n\n\ndef build(name):\n    print(name)\n";
+    std::fs::write(project.python_path().join("circular_app.py"), app).unwrap();
+    std::fs::write(project.python_path().join("circular_cmds.py"), commands).unwrap();
+    let params = json!([{"name": "name", "opts": ["--name"], "nargs": 1}]);
+    let shim = project.wrap("circular_app", "main", "build", params);
+    for module in ["circular_cmds", "missing"] {
+        project.change(|manifest| manifest["command"]["dispatch"]["module"] = json!(module));
+        let out = project.run(&shim, &["--name", "x"]);
+        assert_eq!(text(&out.stdout), "app", "{}", text(&out.stderr));
+        assert_eq!(out.status.code(), Some(0));
     }
 }
 

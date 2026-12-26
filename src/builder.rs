@@ -500,12 +500,10 @@ pub fn extract_kwargs(spec: &CommandSpec, matches: &ArgMatches) -> Map<String, V
     kwargs
 }
 
-/// The flags and lists that weren't given and have no default in the manifest. That can be `None`
-/// (`draft: bool | None = None`), or `False` and an empty list: only the function knows.
-pub fn params_without_value(spec: &CommandSpec, matches: &ArgMatches) -> Vec<String> {
-    let is_open = |param: &ParamSpec| {
-        param.default.is_none() && (is_multi(param) || param.is_flag && !param.count)
-    };
+/// The parameters that weren't given. Their default in the manifest is the one from the time of the
+/// export (`Path.cwd()`), and `null` can stand for `None`, `False` or an empty list: only the
+/// function knows. Clamped values are left out, because the function has the unchanged number.
+pub fn params_not_given(spec: &CommandSpec, matches: &ArgMatches) -> Vec<String> {
     let from_user = [
         Some(ValueSource::CommandLine),
         Some(ValueSource::EnvVariable),
@@ -514,7 +512,7 @@ pub fn params_without_value(spec: &CommandSpec, matches: &ArgMatches) -> Vec<Str
     spec.params
         .iter()
         .zip(arg_ids(spec))
-        .filter(|(param, _)| param.expose_value && is_open(param))
+        .filter(|(param, _)| param.expose_value && !param.clamp)
         .filter(|(param, id)| {
             let has_negation = param.is_flag && !param.secondary_opts.is_empty();
             !is_given(id) && !(has_negation && is_given(&neg_arg_id(id)))

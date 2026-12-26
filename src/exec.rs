@@ -86,8 +86,12 @@ def _is_from(obj, *frameworks):
 def _run_program():
     raise SystemExit(_load(app_module, app_attr)())
 
-def _value_if_not_given(func, name, fallback):
-    """The value of a flag or list that wasn't given; if only the program knows it, it runs"""
+def _value_if_not_given(func, name, value, tag):
+    """The default of a parameter that wasn't given; if only the program knows it, it runs.
+
+    `value` is the default at the time of `clapshim wrap`, in the form that the function gets it.
+    It can be outdated (`root: Path = Path.cwd()`), or have been None (then it's False or `[]`).
+    """
     try:
         param = inspect.signature(func, eval_str=True).parameters[name]
     except Exception:
@@ -101,15 +105,20 @@ def _value_if_not_given(func, name, fallback):
     # Typer calls a function given as the default, and converts what it returns
     if default is ... or callable(default) and not is_missing or options and is_missing:
         _run_program()
-    if options:
-        return default
+    default = default if is_missing else _coerce(default, tag)
+    if default == value:
+        return value
     # Click passes its own value (`()`), whatever default the function has. Typer passes that
     # default, and needs an annotation for a list.
     is_empty = is_missing or default is not None and not default
-    if isinstance(fallback, list) and (is_empty or param.annotation is inspect.Parameter.empty):
-        return fallback
-    if any(cls.__module__ == "typer.main" for cls in type(_load_app()).__mro__):
-        return fallback if is_missing else default
+    is_unknown = param.annotation is inspect.Parameter.empty and not options
+    if value == [] and (is_empty or is_unknown):
+        return value
+    if options or any(cls.__module__ == "typer.main" for cls in type(_load_app()).__mro__):
+        if is_missing:
+            return value
+        if default is None or type(default) is type(value):  # else Typer converts it
+            return default
     _run_program()
 
 def _run_cyclopts_app():
@@ -175,15 +184,23 @@ def _exit_code(exc):
     rich_utils.rich_abort_error() if rich_utils else print("Aborted!", file=sys.stderr)
     return 1
 
-for k, tag in coercions.items():
-    if k in kwargs and tag != "default":
-        kwargs[k] = _coerce(kwargs[k], tag)
-
-func = _load(mod_name, qualname)
-for k, tag in coercions.items():
-    if tag == "default" and app_module:
-        kwargs[k] = _value_if_not_given(func, k, kwargs[k])
+try:
+    func = _load(mod_name, qualname)
+except Exception:
+    if not app_module:
+        raise
+    func = None
+if func is None:
+    # The program imports the module of the application first, and this one can depend on that. If
+    # there's another reason, the program shows the error.
+    _run_program()
 _run_cyclopts_app()
+for k, tag in coercions.items():
+    if k in kwargs:
+        is_given, tag = not tag.startswith("default:"), tag.removeprefix("default:")
+        kwargs[k] = _coerce(kwargs[k], tag)
+        if not is_given and app_module:
+            kwargs[k] = _value_if_not_given(func, k, kwargs[k], tag)
 try:
     func(**kwargs)
 except (Exception, KeyboardInterrupt) as exc:
@@ -269,8 +286,8 @@ fn program_path(name: &str) -> OsString {
 }
 
 /// Execute a direct-dispatch-eligible leaf function directly, skipping CLI framework parsing.
-/// The program sees `raw_args` in `sys.argv`. For the coercion `default`, a parameter gets the
-/// default of the function, or its value in `kwargs` if there is none. Falls back to
+/// The program sees `raw_args` in `sys.argv`. With the coercion `default:TAG`, a parameter wasn't
+/// given and gets the default of the function; the one in `kwargs` can be outdated. Falls back to
 /// [`exec_passthrough`] if `kwargs` are too long for a command line.
 pub fn exec_direct<S: AsRef<OsStr>>(
     manifest: &Manifest,
