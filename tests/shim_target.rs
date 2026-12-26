@@ -78,7 +78,9 @@ fn commands_do_not_link_into_the_cache_of_uv() {
     assert_eq!(run(installed(), &dir, &["wrap", "tool"]).0, Some(0));
     let (code, text) = run(&cached(&dir), &dir, &["refresh", "tool"]);
     assert_eq!(code, Some(0), "{text}");
-    assert_eq!(std::fs::read_link(&tool).unwrap(), installed());
+    // `target` can be a link itself (a shared build cache)
+    let installed = installed().canonicalize().unwrap();
+    assert_eq!(std::fs::read_link(&tool).unwrap(), installed);
 }
 
 #[test]
