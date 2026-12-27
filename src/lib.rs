@@ -183,14 +183,18 @@ pub fn dispatch_manifest_with_dir(
     }
 
     // 1. Dynamic Rust completions (`COMPLETE=<shell> <cmd>`) — ~2 ms, zero Python!
-    if let Some(shell) = std::env::var_os("COMPLETE") {
+    if let Some(shell) = std::env::var_os("COMPLETE")
+        && let Some(shell_name) = Path::new(&shell).file_stem().and_then(|s| s.to_str())
+        && clap_complete::env::Shells::builtins()
+            .completer(shell_name)
+            .is_some()
+    {
         if let Err(err) = escape::check_name(manifest) {
             eprintln!("clapshim: {err}");
             return ExitCode::from(1);
         }
         // fish, zsh and elvish escape a word when they insert it
-        let shell = Path::new(&shell).file_stem().unwrap_or_default();
-        let has_escapes = ["fish", "zsh", "elvish"].iter().any(|name| shell == *name);
+        let has_escapes = ["fish", "zsh", "elvish"].contains(&shell_name);
         let command = || match has_escapes {
             true => builder::build_command(manifest),
             false => escape::command_for_shell(manifest, "bash"),

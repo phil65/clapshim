@@ -58,6 +58,30 @@ fn completion_scripts_of_the_program_ask_the_program() {
 }
 
 #[test]
+fn non_shell_complete_env_var_does_not_abort_command() {
+    // Failed before the fix: `COMPLETE=1` caused `clapshim: completion error` and exit code 1.
+    for value in ["1", "true", "", "unknown"] {
+        let (out, _dir) = clapshim(&["run", "{}"], &[("COMPLETE", value)]);
+        assert!(
+            out.status.success(),
+            "COMPLETE={value:?}: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "DEPLOYING");
+    }
+    // Recognized shell names (including full paths) still trigger dynamic completions.
+    for value in ["zsh", "/bin/zsh"] {
+        let (out, _dir) = clapshim(&["run", "{}"], &[("COMPLETE", value)]);
+        assert!(out.status.success(), "COMPLETE={value:?}: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("_clap_dynamic_completer_my_tool"),
+            "COMPLETE={value:?}: {stdout}"
+        );
+    }
+}
+
+#[test]
 fn installed_dynamic_zsh_completions_are_registered() {
     // Failed before the fix: without `#compdef`, zsh ignored the file.
     let args = ["completions", "{}", "zsh", "--install", "--dynamic"];

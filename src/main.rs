@@ -194,10 +194,7 @@ fn load_target_manifest(
         return Manifest::load(as_path);
     }
     if let Some(dir) = bin_dir {
-        let candidate = manifest_path_for(dir, target);
-        if candidate.is_file() {
-            return Manifest::load(&candidate);
-        }
+        return Manifest::load(&manifest_path_for(dir, target));
     }
     if let Ok(found) = wrap::find_command_in_path(target)
         && let Some(dir) = found.parent()
@@ -207,7 +204,7 @@ fn load_target_manifest(
             return Manifest::load(&candidate);
         }
     }
-    let dir = resolve_bin_dir(bin_dir);
+    let dir = resolve_bin_dir(None);
     Manifest::load(&manifest_path_for(&dir, target))
 }
 

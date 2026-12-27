@@ -7,7 +7,7 @@ use clap_complete::Shell;
 
 use crate::env_defaults;
 use crate::escape;
-use crate::manifest::{Error, Manifest, Result, WrapRecord, manifest_path_for};
+use crate::manifest::{Error, Manifest, Result, WrapRecord, manifest_path_for, share_dir_for};
 use crate::shebang::{self, Python};
 
 const ORIG_SUFFIX: &str = ".clapshim-orig";
@@ -26,19 +26,41 @@ fn command_in(dir: &Path, cmd_name: &str, has_ending: bool) -> PathBuf {
     dir.join(cmd_name)
 }
 
-/// Locate the executable `<cmd_name>` on `PATH` (or inside an explicit `bin_dir`).
-pub fn find_command_in_path(cmd_name: &str) -> Result<PathBuf> {
-    let path_var = std::env::var_os("PATH")
-        .ok_or_else(|| Error::Message("PATH environment variable is not set".to_string()))?;
-    for dir in std::env::split_paths(&path_var) {
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_command_in_paths(cmd_name: &str, path_var: &std::ffi::OsStr) -> Result<PathBuf> {
+    for dir in std::env::split_paths(path_var) {
         let candidate = command_in(&dir, cmd_name, cfg!(windows));
-        if candidate.exists() {
+        if is_executable_file(&candidate) {
             return Ok(candidate);
         }
     }
     Err(Error::Message(format!(
         "command '{cmd_name}' not found on PATH"
     )))
+}
+
+/// Locate the executable `<cmd_name>` on `PATH` (or inside an explicit `bin_dir`).
+pub fn find_command_in_path(cmd_name: &str) -> Result<PathBuf> {
+    let path_var = std::env::var_os("PATH")
+        .ok_or_else(|| Error::Message("PATH environment variable is not set".to_string()))?;
+    find_command_in_paths(cmd_name, &path_var)
 }
 
 /// Inspect a Python console script's shebang (or `#!/bin/sh` + `'''exec'` trampoline) to find
@@ -832,11 +854,7 @@ pub fn list_wrapped(bin_dir: &Path) -> Result<Vec<(PathBuf, Manifest)>> {
 /// The commands with a manifest under `<bin_dir>/../share/clapshim/`: name, path and content,
 /// also if the file can't be read as a manifest.
 pub fn wrapped_manifests(bin_dir: &Path) -> Result<Vec<(String, PathBuf, Result<Manifest>)>> {
-    let share_dir = bin_dir
-        .parent()
-        .unwrap_or(bin_dir)
-        .join("share")
-        .join("clapshim");
+    let share_dir = share_dir_for(bin_dir);
     let mut items = Vec::new();
     if !share_dir.is_dir() {
         return Ok(items);
@@ -989,5 +1007,41 @@ mod tests {
         std::fs::write(tmp.path().join("python"), "").unwrap();
         let sibling = tmp.path().join("python");
         assert_eq!(detect_python_for_script(&script), sibling.to_string_lossy());
+    }
+
+    #[test]
+    fn find_command_in_path_skips_directories_and_non_executable_files() {
+        let tmp = TempDir::new().unwrap();
+        let dir_with_subdir = tmp.path().join("d1");
+        let dir_with_nonexec = tmp.path().join("d2");
+        let dir_with_exec = tmp.path().join("d3");
+        std::fs::create_dir_all(dir_with_subdir.join("mytool")).unwrap();
+        std::fs::create_dir_all(&dir_with_nonexec).unwrap();
+        std::fs::create_dir_all(&dir_with_exec).unwrap();
+
+        let nonexec = dir_with_nonexec.join("mytool");
+        std::fs::write(&nonexec, "not executable").unwrap();
+        let exec = dir_with_exec.join("mytool");
+        std::fs::write(&exec, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&nonexec, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let path_var =
+            std::env::join_paths([&dir_with_subdir, &dir_with_nonexec, &dir_with_exec]).unwrap();
+        let found = find_command_in_paths("mytool", &path_var).unwrap();
+        #[cfg(unix)]
+        assert_eq!(found, exec);
+        #[cfg(not(unix))]
+        assert_eq!(found, nonexec);
+
+        #[cfg(unix)]
+        {
+            let only_bad = std::env::join_paths([&dir_with_subdir, &dir_with_nonexec]).unwrap();
+            assert!(find_command_in_paths("mytool", &only_bad).is_err());
+        }
     }
 }

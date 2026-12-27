@@ -44,8 +44,8 @@ struct Scan<'a> {
     /// The command found so far.
     command: &'a CommandSpec,
     parents: Vec<&'a CommandSpec>,
-    /// The options found so far, of all commands.
-    given: Vec<&'a ParamSpec>,
+    /// The options found so far, of all commands, and whether matched via `secondary_opts`.
+    given: Vec<(&'a ParamSpec, bool)>,
     /// Number of positional arguments of `command` found so far.
     words: usize,
     /// Whether an option followed a positional argument of `command`.
@@ -92,8 +92,8 @@ impl<'a> Scan<'a> {
             Some((name, value)) => (name, Some(value)),
             None => (token, None),
         };
-        if let Some(param) = find_option(self.command, name) {
-            self.found(param)?;
+        if let Some((param, is_secondary)) = find_option(self.command, name) {
+            self.found(param, is_secondary)?;
             return match value {
                 _ if is_flag(param) => GO_ON,
                 Some(value) => check_number(param, value),
@@ -114,7 +114,7 @@ impl<'a> Scan<'a> {
         let mut chars = token.chars();
         chars.next();
         while let Some(ch) = chars.next() {
-            let Some(param) = find_option(self.command, &format!("-{ch}")) else {
+            let Some((param, is_secondary)) = find_option(self.command, &format!("-{ch}")) else {
                 if is_negative_number(token) {
                     return for_python(format!("'{token}' can be a number"));
                 }
@@ -123,7 +123,7 @@ impl<'a> Scan<'a> {
                 }
                 return FOR_CLAP; // `-h`, or unknown
             };
-            self.found(param)?;
+            self.found(param, is_secondary)?;
             if !is_flag(param) {
                 let value = chars.as_str();
                 if value.starts_with('=') {
@@ -138,7 +138,7 @@ impl<'a> Scan<'a> {
         GO_ON
     }
 
-    fn found(&mut self, param: &'a ParamSpec) -> Step {
+    fn found(&mut self, param: &'a ParamSpec, is_secondary: bool) -> Step {
         if !is_known_to_clap(param) {
             return for_python(format!("clap doesn't know the option '{}'", param.name));
         }
@@ -146,11 +146,14 @@ impl<'a> Scan<'a> {
         if param.is_eager || is_version(param) {
             return for_python(format!("option '{}' comes before the others", param.name));
         }
-        let repeated = self.given.iter().any(|given| std::ptr::eq(*given, param));
+        let repeated = self
+            .given
+            .iter()
+            .any(|(given, _)| std::ptr::eq(*given, param));
         if repeated && !param.multiple && !param.count {
             return for_python(format!("option '{}' is given twice", param.name));
         }
-        self.given.push(param);
+        self.given.push((param, is_secondary));
         GO_ON
     }
 
@@ -237,11 +240,16 @@ impl<'a> Scan<'a> {
             .chain([&self.command])
             .flat_map(|c| &c.params);
         if let Some(name) = params.find_map(|param| {
-            let given = self.given.iter().any(|given| std::ptr::eq(*given, param));
+            // Secondary switch flags (`--no-debug`) are a separate clap Arg, so clap still
+            // evaluates the primary flag's envvar unless the primary flag itself was passed.
+            let given_primary = self
+                .given
+                .iter()
+                .any(|(given, is_secondary)| std::ptr::eq(*given, param) && !is_secondary);
             let name = param
                 .envvar
                 .as_deref()
-                .filter(|name| !given && !name.is_empty())?;
+                .filter(|name| !given_primary && !name.is_empty())?;
             std::env::var_os(name).map(|_| name)
         }) {
             return for_python(format!("the environment variable '{name}' is set"));
@@ -268,8 +276,16 @@ fn names(param: &ParamSpec) -> impl Iterator<Item = &String> {
     param.opts.iter().chain(&param.secondary_opts)
 }
 
-fn find_option<'a>(command: &'a CommandSpec, name: &str) -> Option<&'a ParamSpec> {
-    options(command).find(|p| names(p).any(|n| n == name))
+fn find_option<'a>(command: &'a CommandSpec, name: &str) -> Option<(&'a ParamSpec, bool)> {
+    options(command).find_map(|p| {
+        if p.opts.iter().any(|n| n == name) {
+            Some((p, false))
+        } else if p.secondary_opts.iter().any(|n| n == name) {
+            Some((p, true))
+        } else {
+            None
+        }
+    })
 }
 
 fn is_flag(param: &ParamSpec) -> bool {

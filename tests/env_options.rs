@@ -73,3 +73,79 @@ fn the_program_reads_the_variable_itself() {
     assert!(direct.starts_with("hello x False"), "{direct}");
     assert!(!direct.contains("from-env"), "{direct}");
 }
+
+#[test]
+fn flag_switch_secondary_opt_overrides_env_var() {
+    let dir = TempDir::new().unwrap();
+    let module = r#"import sys
+
+
+def main():
+    print("main", sys.argv[1:])
+
+
+def run(debug=False):
+    print("direct", debug)
+"#;
+    std::fs::write(dir.path().join("switch_mod.py"), module).unwrap();
+    let manifest = json!({
+        "schema_version": 1,
+        "name": "demo",
+        "python": "python3",
+        "entrypoint": {"module": "switch_mod", "attr": "main"},
+        "command": {
+            "name": "demo",
+            "dispatch": {"mode": "direct", "module": "switch_mod", "qualname": "run"},
+            "params": [
+                {
+                    "name": "debug",
+                    "opts": ["-d", "--debug"],
+                    "secondary_opts": ["-D", "--no-debug"],
+                    "is_flag": true,
+                    "flag_value": true,
+                    "default": false,
+                    "envvar": "DEMO_DEBUG",
+                },
+            ],
+        },
+    });
+    let path = dir.path().join("demo.json");
+    std::fs::write(&path, manifest.to_string()).unwrap();
+
+    let call = |env_val: Option<&str>, args: &[&str]| {
+        let mut cmd = Command::new(Path::new(env!("CARGO_BIN_EXE_clapshim")));
+        cmd.env("PYTHONPATH", dir.path()).env_remove("DEMO_DEBUG");
+        if let Some(v) = env_val {
+            cmd.env("DEMO_DEBUG", v);
+        }
+        let out = cmd
+            .arg("run")
+            .arg(&path)
+            .arg("--")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "env={env_val:?} args={args:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    // Failed before the fix: clap evaluated DEMO_DEBUG and exited 2 on `--no-debug` / `-D`
+    for val in ["true", "1", ""] {
+        assert_eq!(
+            call(Some(val), &["--no-debug"]).trim(),
+            "main ['--no-debug']"
+        );
+        assert_eq!(call(Some(val), &["-D"]).trim(), "main ['-D']");
+    }
+    // Primary flag with env set still dispatches directly; unset env + secondary flag dispatches directly
+    assert_eq!(call(Some("1"), &["--debug"]).trim(), "direct True");
+    assert_eq!(call(None, &["--no-debug"]).trim(), "direct False");
+    // `--help` still shows `[env: DEMO_DEBUG]` without leaking the value
+    let help = call(Some("1"), &["--help"]);
+    assert!(help.contains("[env: DEMO_DEBUG]"), "{help}");
+    assert!(!help.contains("DEMO_DEBUG=1"), "{help}");
+}

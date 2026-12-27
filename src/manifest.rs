@@ -274,16 +274,46 @@ fn name_by_key(spec: &mut CommandSpec) {
     }
 }
 
+/// Normalize a directory path to an absolute lexical path without `.` or `..` components,
+/// so taking `.parent()` yields the true parent even for `.`, `..`, or `foo/..`.
+fn normalize_dir(dir: &Path) -> PathBuf {
+    use std::path::Component;
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let abs = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut out = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Resolve the `share/clapshim` directory for a `bin_dir`.
+///
+/// Layout: `<bin_dir>/../share/clapshim`
+pub fn share_dir_for(bin_dir: &Path) -> PathBuf {
+    let normalized = normalize_dir(bin_dir);
+    normalized
+        .parent()
+        .unwrap_or(&normalized)
+        .join("share")
+        .join("clapshim")
+}
+
 /// Resolve the default manifest path for a wrapped command living in `bin_dir`.
 ///
 /// Layout: `<bin_dir>/../share/clapshim/<cmd_name>.json`
 pub fn manifest_path_for(bin_dir: &Path, cmd_name: &str) -> PathBuf {
-    bin_dir
-        .parent()
-        .unwrap_or(bin_dir)
-        .join("share")
-        .join("clapshim")
-        .join(format!("{cmd_name}.json"))
+    share_dir_for(bin_dir).join(format!("{cmd_name}.json"))
 }
 
 fn disabled_direct(spec: &CommandSpec) -> bool {
