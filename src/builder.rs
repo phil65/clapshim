@@ -7,15 +7,17 @@ use serde_json::{Map, Number, Value};
 use crate::manifest::{CommandSpec, Manifest, Nargs, ParamSpec};
 use crate::scan::is_known_to_clap;
 
+const HELP_ARG_ID: &str = "__clapshim_help";
 const NEG_PREFIX: &str = "__clapshim_neg_";
 const DUP_SEP: &str = "__clapshim_dup_";
 
 /// The clap argument id of each parameter of `spec`, in order.
 ///
 /// Click options may share one parameter (feature switches: `--upper` / `--lower` both set
-/// `transform`); clap needs unique ids, so repeats get a suffix.
+/// `transform`), and parameters may be named `help` or `version` (which clap reserves for its
+/// built-in flags); clap needs unique ids, so collisions get a suffix.
 pub fn arg_ids(spec: &CommandSpec) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::from(["help", "version", HELP_ARG_ID]);
     spec.params
         .iter()
         .enumerate()
@@ -95,20 +97,25 @@ fn build_subcommand(spec: &CommandSpec, version: Option<&str>) -> Command {
         cmd = cmd.hide(true);
     }
 
-    let uses_version_flag = spec
-        .params
-        .iter()
-        .any(|p| p.opts.iter().any(|o| o == "-V" || o == "--version"));
+    let has_opt = |pred: fn(&str) -> bool| {
+        spec.params
+            .iter()
+            .any(|p| p.opts.iter().chain(&p.secondary_opts).any(|o| pred(o)))
+    };
+    let uses_version_flag = has_opt(|o| o == "-V" || o == "--version");
     if let Some(v) = version
         && !uses_version_flag
     {
         cmd = cmd.version(v.to_string());
     }
 
-    let uses_short_h = spec.params.iter().any(|p| p.opts.iter().any(|o| o == "-h"));
-    if uses_short_h {
+    let uses_short_h = has_opt(|o| o == "-h");
+    let uses_long_help = has_opt(|o| o == "--help");
+    if uses_long_help {
+        cmd = cmd.disable_help_flag(true);
+    } else if uses_short_h {
         cmd = cmd.disable_help_flag(true).arg(
-            Arg::new("help")
+            Arg::new(HELP_ARG_ID)
                 .long("help")
                 .action(ArgAction::Help)
                 .help("Print help"),
@@ -222,6 +229,8 @@ fn build_args(param: &ParamSpec, id: &str) -> Vec<Arg> {
         && !mv.is_empty()
     {
         arg = arg.value_name(mv.clone());
+    } else if id != param.name && !param.is_flag && !param.count {
+        arg = arg.value_name(param.name.to_uppercase());
     }
     if let Some(ev) = &param.envvar
         && !ev.is_empty()
@@ -1058,5 +1067,116 @@ mod tests {
         cmd.build(); // clap's debug assertions reject duplicate argument ids
         assert!(parse(&manifest, &["--lower"]).is_ok());
         assert!(parse(&manifest, &["--transform"]).is_ok());
+    }
+
+    #[test]
+    fn params_named_help_or_version_do_not_collide_with_clap_builtins() {
+        // 1. Parameter named `help` alongside `-h, --host`
+        let manifest = manifest_with(vec![
+            ParamSpec {
+                opts: vec!["-h".to_string(), "--host".to_string()],
+                value_type: Some("str".to_string()),
+                ..value_option("host")
+            },
+            ParamSpec {
+                opts: vec!["--help-topic".to_string()],
+                value_type: Some("str".to_string()),
+                ..value_option("help")
+            },
+        ]);
+        let mut cmd = build_command(&manifest);
+        cmd.build();
+        let kwargs = parse(&manifest, &["-h", "localhost", "--help-topic", "auth"]).unwrap();
+        assert_eq!(kwargs["host"], json!("localhost"));
+        assert_eq!(kwargs["help"], json!("auth"));
+        let help = cmd
+            .find_subcommand_mut("build")
+            .unwrap()
+            .render_help()
+            .to_string();
+        assert!(help.contains("--help-topic <HELP>"), "{help}");
+        assert!(!help.contains("__CLAPSHIM_DUP_"), "{help}");
+
+        // 2. Parameter named `help` without `-h`, and parameter named `version` on versioned root
+        let mut root_manifest = sample_manifest();
+        root_manifest.command.subcommands.clear();
+        root_manifest.command.params = vec![
+            ParamSpec {
+                opts: vec!["--help-topic".to_string()],
+                value_type: Some("str".to_string()),
+                ..value_option("help")
+            },
+            ParamSpec {
+                opts: vec!["--target-version".to_string()],
+                value_type: Some("str".to_string()),
+                ..value_option("version")
+            },
+        ];
+        let mut cmd = build_command(&root_manifest);
+        cmd.build();
+        let help = cmd.render_help().to_string();
+        assert!(help.contains("--help-topic <HELP>"), "{help}");
+        assert!(help.contains("--target-version <VERSION>"), "{help}");
+        let matches = build_command(&root_manifest)
+            .try_get_matches_from(["demo", "--help-topic", "cli", "--target-version", "2"])
+            .unwrap();
+        let kwargs = extract_kwargs(&root_manifest.command, &matches);
+        assert_eq!(kwargs["help"], json!("cli"));
+        assert_eq!(kwargs["version"], json!("2"));
+    }
+
+    #[test]
+    fn secondary_opts_with_short_h_version_or_cleo_globals_do_not_collide() {
+        // `-h` and `-V` in `secondary_opts` on a versioned root command
+        let mut manifest = sample_manifest();
+        manifest.command.subcommands.clear();
+        manifest.command.params = vec![
+            ParamSpec {
+                name: "human".to_string(),
+                opts: vec!["-H".to_string(), "--human".to_string()],
+                secondary_opts: vec!["-h".to_string(), "--no-human".to_string()],
+                ..flag("human", json!(true), Some(json!(false)))
+            },
+            ParamSpec {
+                name: "verbose".to_string(),
+                opts: vec!["-v".to_string(), "--verbose".to_string()],
+                secondary_opts: vec!["-V".to_string(), "--quiet".to_string()],
+                ..flag("verbose", json!(true), Some(json!(false)))
+            },
+        ];
+        let mut cmd = build_command(&manifest);
+        cmd.build();
+        let help = cmd.render_help().to_string();
+        assert_eq!(help.matches("  -h,").count(), 1, "{help}");
+        assert_eq!(help.matches("  -V,").count(), 1, "{help}");
+        let matches = build_command(&manifest)
+            .try_get_matches_from(["demo", "-h", "-V"])
+            .unwrap();
+        let kwargs = extract_kwargs(&manifest.command, &matches);
+        assert_eq!(kwargs["human"], json!(false));
+        assert_eq!(kwargs["verbose"], json!(false));
+
+        // Cleo global options must not duplicate a switch's `secondary_opts` (e.g. `--no-ansi`)
+        let mut cleo_manifest = sample_manifest();
+        cleo_manifest.command.usage = "demo [options] [--] <command> [<arguments>]".to_string();
+        cleo_manifest
+            .command
+            .subcommands
+            .get_mut("build")
+            .unwrap()
+            .params = vec![ParamSpec {
+            name: "ansi".to_string(),
+            opts: vec!["--ansi".to_string()],
+            secondary_opts: vec!["--no-ansi".to_string()],
+            ..flag("ansi", json!(true), Some(json!(true)))
+        }];
+        crate::cleo::complete(&mut cleo_manifest.command);
+        let mut cmd = build_command(&cleo_manifest);
+        cmd.build();
+        let matches = build_command(&cleo_manifest)
+            .try_get_matches_from(["demo", "build", "--no-ansi"])
+            .unwrap();
+        let (leaf, leaf_matches) = resolve_matched(&cleo_manifest.command, &matches);
+        assert_eq!(extract_kwargs(leaf, leaf_matches)["ansi"], json!(false));
     }
 }

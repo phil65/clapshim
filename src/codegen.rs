@@ -140,6 +140,10 @@ fn sanitize_crate_name(name: &str) -> String {
     }
     if out.is_empty() {
         "cli".to_string()
+    } else if out.starts_with('-') {
+        format!("cli{out}")
+    } else if !out.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        format!("cli-{out}")
     } else {
         out
     }
@@ -201,5 +205,47 @@ mod tests {
         let cargo_toml = std::fs::read_to_string(out.path().join("Cargo.toml")).unwrap();
         let dep = format!("clapshim = \"{}\"", env!("CARGO_PKG_VERSION"));
         assert!(cargo_toml.contains(&dep), "{cargo_toml}");
+    }
+
+    #[test]
+    fn crate_name_is_valid_for_commands_starting_with_digit_or_symbol() {
+        for (input, expected) in [
+            ("2to3", "cli-2to3"),
+            ("@tool", "cli-tool"),
+            ("-foo", "cli-foo"),
+            ("_tool", "_tool"),
+            ("", "cli"),
+            ("demo", "demo"),
+        ] {
+            assert_eq!(sanitize_crate_name(input), expected, "{input}");
+        }
+
+        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "name": "2to3",
+            "python": "python3",
+            "entrypoint": {"module": "lib2to3.main", "attr": "main"},
+            "command": {"name": "2to3"},
+        }))
+        .unwrap();
+        let out = tempfile::TempDir::new().unwrap();
+        generate_standalone_project(&manifest, out.path(), false).unwrap();
+        let cargo_toml = std::fs::read_to_string(out.path().join("Cargo.toml")).unwrap();
+        assert!(
+            cargo_toml.contains("name = \"cli-2to3-shim\""),
+            "{cargo_toml}"
+        );
+        assert!(cargo_toml.contains("name = \"2to3\""), "{cargo_toml}");
+
+        let meta = ProcessCommand::new("cargo")
+            .args(["metadata", "--no-deps", "--format-version=1"])
+            .current_dir(out.path())
+            .output()
+            .unwrap();
+        assert!(
+            meta.status.success(),
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&meta.stderr)
+        );
     }
 }

@@ -57,7 +57,12 @@ fn insert(commands: &mut BTreeMap<String, CommandSpec>, name: &str, mut command:
 
 fn add_global_options(command: &mut CommandSpec) {
     for option in global_options() {
-        let is_taken = |name| command.params.iter().any(|p| p.opts.contains(name));
+        let is_taken = |name| {
+            command
+                .params
+                .iter()
+                .any(|p| p.opts.contains(name) || p.secondary_opts.contains(name))
+        };
         if !option.opts.iter().any(is_taken) {
             command.params.push(option);
         }
